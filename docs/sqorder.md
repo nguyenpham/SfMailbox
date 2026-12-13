@@ -52,3 +52,16 @@ square order, which favours this generator and the hybrid by about 1 %):
 | SF19 | 1.105 |
 
 Exact: `verify.py` passed (canonical bench 2,331,920, perft suite, debug asserts, scalar).
+
+## Match result (2026-12-14)
+
+10+0.1, 1 thread, Hash 16 MB, UHO_4060_v4, `timemargin=100`, 2,000 games against SF19 (the same
+command as results.md §4.2):
+
+| build | bench speed vs SF19 (same tree) | W / L / D | pentanomial | Elo vs SF19 | nElo |
+|---|---|---|---|---|---|
+| main 0106a23 (for comparison) | 0.85 (other tree) | 527 / 563 / 910 | `[0, 230, 577, 192, 1]` | −6.3 ± 7.0 | −13.6 ± 15.2 |
+| **sqorder 57f3b93** | 0.916 | 502 / 561 / 937 | `[1, 242, 572, 185, 0]` | **−10.3 ± 7.1** | −22.2 ± 15.2 |
+
+Not better than main (the difference is well inside the error bars), so this branch is **not merged**.
+Its search tree is SF19's (move order by square), not main's; the faster nodes did not show up as Elo.
