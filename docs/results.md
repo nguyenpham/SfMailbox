@@ -18,6 +18,9 @@ Engines:
 
 Both mailbox builds are exact (canonical bench 2331920, perft suite, debug asserts: [testing.md](testing.md)).
 
+The short commit ids in the tables (7775e20, e7010c0, 7ca6ec3 ...) name the development steps. The public
+repository starts from one commit with the final code, so they are labels here, not commits to check out.
+
 ## 1. Summary
 
 | | perft speed (no bulk) | search speed (bench) | Elo vs SF19 at 10+0.1 |
