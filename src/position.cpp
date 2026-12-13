@@ -1211,9 +1211,10 @@ int Position::slot_squares(Color c, u16 sl, Square* out) const {
     for (u64 m = slot_square_mask(board_vec(board.data()), slotOf, c, sl); m; m &= m - 1)
         out[n++] = Square(__builtin_ctzll(m));
 #else
-    for (Square s = SQ_A1; s <= SQ_H8; ++s)
-        if (board[s] != NO_PIECE && color_of(board[s]) == c && (sl & (1 << slotOf[s])))
-            out[n++] = s;
+    // Scalar: the piece in each slot is known, so its square is found in that
+    // piece's list (at most 10 entries, usually 1-2)
+    for (unsigned m = sl; m; m &= m - 1)
+        out[n++] = slot_square_scalar(c, __builtin_ctz(m));
 #endif
     return n;
 }
@@ -1308,12 +1309,12 @@ void Position::attacks_from(const StateInfo* anc, const u16* dirty) const {
             std::memset(st->att[c], 0, sizeof(st->att[c]));
     }
     for (Color c : {WHITE, BLACK})
-        for (Square sq = SQ_A1; sq <= SQ_H8; ++sq)
+        for (unsigned dm = dirty[c] & slotUsed[c]; dm; dm &= dm - 1)
         {
-            const Piece pc = board[sq];
-            if (pc == NO_PIECE || color_of(pc) != c || !(dirty[c] & (1 << slotOf[sq])))
-                continue;
-            const u16 bit = u16(1 << slotOf[sq]);
+            const int    i   = __builtin_ctz(dm);
+            const Square sq  = slot_square_scalar(c, i);
+            const Piece  pc  = board[sq];
+            const u16    bit = u16(1 << i);
             u16*         t   = st->att[c];
             switch (type_of(pc))
             {

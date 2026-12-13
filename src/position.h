@@ -209,6 +209,13 @@ class Position {
     u16        slots(Color c) const { return slotUsed[c]; }
     // The squares of the pieces of colour c in the slots 'sl', in square order
     int        slot_squares(Color c, u16 sl, Square* out) const;
+    Square     slot_square_scalar(Color c, int i) const {
+        const Piece   pc = Piece(slotPc[c][i]);
+        const Square* l  = pieceList[pc];
+        for (int k = 0;; ++k)
+            if (slotOf[l[k]] == i)
+                return l[k];
+    }
 #ifndef MB_ATT_DEPTH
     #define MB_ATT_DEPTH 4
 #endif
