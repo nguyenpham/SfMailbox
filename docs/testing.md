@@ -125,6 +125,13 @@ BENCH_AFFINITY=0x30 python ../tests/bench_rr.py 20 ./sfmb-main.exe ./sfmb.exe   
 
 Compare only runs pinned the same way: the V-cache CCD runs everything faster.
 
+**Same tree first.** Bench speed is cycles per node, which compares two builds only when they
+search the same tree: check that both print the same `Nodes searched`. A change in the order of
+generated moves changes the release tree (the canonical builds sort and hide it); then the
+nodes may be cheaper or dearer on average and the "speed" is an artefact (2026-12-13:
+`attack-tables` read as 1.075 per node on a tree with 21 % more nodes; on main's tree it was
+0.988, docs/attack-tables.md §7.0). Compare the canonical builds, or undo the order change.
+
 ### 4.2 Perft on a busy PC: `tests/perft_rr.py`
 
 ```

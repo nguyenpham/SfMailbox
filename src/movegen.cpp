@@ -426,7 +426,7 @@ Move* generate_all(const Position& pos, Move* moveList) {
         }
 
         moveList = generate_pawn_moves<Us, Type>(pos, moveList, evTarget);
-#ifndef MB_NO_ATT
+#if !defined(MB_NO_ATT) && defined(MB_ATT_EVASIONS)
         if constexpr (Type == EVASIONS)
         {
             // Attack table (in check it is always there: the checkers come

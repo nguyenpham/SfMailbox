@@ -5,6 +5,16 @@ update it on the fly and lazily, and answer the search's attack questions from i
 walking or gathering rays. This file is the design, how it is tested, and what it gave.
 Results: section 7.
 
+> **Outcome (corrected 2026-12-13): the attack table does not make the search faster.** On the
+> same search tree as `main` the branch runs at **0.988 of main** (the table costs about 2 %, the
+> blocker flags give about +1 %). The gains first reported here (up to 1.075) were wrong: from
+> step 2 on, the evasions generated from the table came out in another order, the release build
+> searched another tree (bench 2,299,667 nodes instead of main's 1,900,798), and cycles per node
+> of two different trees do not compare. A 10+0.1 match of that build gave **−16.5 ± 7.0 Elo**
+> against Stockfish 19 (main: −6.3 ± 7.0). Section 7.0 has the corrected measurements; the
+> table evasions are now off by default (`MB_ATT_EVASIONS` turns them on). The branch is kept as
+> a documented negative result and is not merged.
+
 Contents:
 
 1. Idea and goal
@@ -192,6 +202,44 @@ not depend on the attack table:
 
 ## 7. Results
 
+### 7.0 Corrected measurements (same tree)
+
+**The mistake.** Bench speed is CPU cycles per node. That compares two builds only when they
+search the same tree, which `verify.py` checks for the canonical builds but nothing checked for
+the release builds. Step 2 generated the evasions of knights, bishops, rooks and queens from the
+table, ordered by target square (the checker first, then outward from the king), where `main`
+keeps Stockfish's order (knights, bishops, rooks, queens, each piece's moves together). Quiet
+evasions with equal history scores keep the generation order, so the release tree changed:
+
+| build | bench nodes (`bench 16 1 13`) |
+|---|---|
+| main, step 1 (`ca5a9f2`), step 5 with `MB_ATT_EVASIONS` off, `-DMB_NO_ATT` | 1,900,798 |
+| steps 2-5 with the table evasions | 2,299,667 |
+| SF19 (another generation order again) | 2,497,913 |
+
+The larger tree happened to have cheaper nodes on average, which read as a speed gain. Pinned
+(`BENCH_AFFINITY=0x30`), 20 rounds, with the DTZ50 job paused (medians within 4 % of the best
+runs):
+
+| build (same tree as main) | per-round median vs main |
+|---|---|
+| main | 1.000 |
+| this branch, table compiled out (`-DMB_NO_ATT`): blocker flags only | 1.009 |
+| this branch, table on, table evasions off (the default now) | 0.988 |
+| (step 5 as reported before, other tree: 1.074 per node, but 2.30 M nodes: 0.93 per bench) | |
+
+**10+0.1 match** of step 5 (`9950b33`, table evasions on) against Stockfish 19, 2,000 games,
+the same settings as in results.md §4.2: W 499 / L 594 / D 907, pentanomial
+`[2, 256, 577, 165, 0]`, **−16.5 ± 7.0 Elo** (main `0106a23`: −6.3 ± 7.0). No speed gain, and
+an evasion order that tries the queen's interpositions before the knight's, fit that result.
+
+**Lesson (also in docs/testing.md):** before comparing bench speeds, check that the builds
+print the same bench node count; if they do not, compare the canonical builds or remove the
+change in order first.
+
+The sections below were written before the mistake was found: their release-build numbers
+from step 2 on are per node of a different tree and do not show the speed.
+
 All on the Ryzen 9 9950X3D, AVX-512 build (`ARCH=x86-64-avx512icl`), while other jobs ran on
 the PC. "main" is the SfMailbox `main` branch (`969145d`), "SF19" the bitboard baseline.
 Bench: `bench 16 1 13`, CPU cycles per node; speeds are medians of the per-round ratios
@@ -270,6 +318,7 @@ saves little.
 | `-DMB_ATT_SEE_FORCE` | experiment: SEE computes the table when it is missing |
 | `-DMB_ATT_QUIETS` | experiment: quiet piece moves from the table (SIMD build) |
 | `-DMB_ATT_CAPTURES` | experiment: piece captures from the table (SIMD build) |
+| `-DMB_ATT_EVASIONS` | evasions of N, B, R, Q from the table (on in steps 2-5; changes the move order, so the release tree; off by default since the correction) |
 
 ## 10. Steps
 

@@ -59,7 +59,8 @@ scalar, canonical, debug, and the baseline), and `python tests/verify.py` checks
 - [docs/results.md](docs/results.md): speed tables, how the speed developed, match results.
 - [docs/attack-tables.md](docs/attack-tables.md) (branch `attack-tables`): a lazy attack table
   ("who attacks whom", 16-bit piece-slot masks per square, AVX-512) and per-square blocker
-  flags: bench 1.075 of `main` (0.86-0.88 of Stockfish 19), exact.
+  flags, exact: a negative result, 0.988 of `main` on the same tree (an early 1.075 was a
+  different-tree artefact; 10+0.1 −16.5 Elo).
 - [docs/speed-analysis.md](docs/speed-analysis.md): where the time goes against Stockfish 19: how a move is
   unmade, how often check is tested, the same-tree search profile, and why perft is at par while the search
   is not.
