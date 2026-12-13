@@ -31,8 +31,13 @@
 #include <cstring>
 #include <initializer_list>
 
+#include "bitops.h"
 #include "mailbox.h"
 #include "position.h"
+
+#if defined(MB_SIMD) && !defined(MB_NO_SQORDER)
+    #define MB_SQORDER 1
+#endif
 
 namespace Stockfish {
 
@@ -407,6 +412,236 @@ Move* generate_all(const Position& pos, Move* moveList) {
     return moveList;
 }
 
+#ifdef MB_SQORDER
+// Square-order generator (docs/sqorder.md): Stockfish 19's generator and its
+// move order, with the mailbox's own means. Sets of squares are made in
+// registers from the board (one compare of the 64 board bytes) and from the
+// ray / step gathers of the mailbox, turned into squares by the lane tables
+// RayLaneOf / StepLaneOf (mailbox.h); no bitboard tables. The pieces are taken
+// in square order and every piece's targets in square order, as Stockfish
+// pops its bitboards, so the release build searches Stockfish 19's tree.
+// The moves are written with Stockfish's AVX-512 "splat" stores.
+namespace Sq {
+
+using BB = u64;
+
+inline BB sq_bb(Square s) { return 1ULL << s; }
+
+// Sets made from the board register
+struct View {
+    __m512i bv;
+    BB      occ, col[COLOR_NB];
+    explicit View(const Piece* bd) {
+        bv         = _mm512_loadu_si512(bd);
+        occ        = _mm512_test_epi8_mask(bv, bv);
+        col[BLACK] = _mm512_test_epi8_mask(bv, _mm512_set1_epi8(8));
+        col[WHITE] = occ & ~col[BLACK];
+    }
+    BB pieces(Color c, PieceType pt) const {
+        return _mm512_cmpeq_epi8_mask(bv, _mm512_set1_epi8(char(make_piece(c, pt))));
+    }
+};
+
+// The squares a piece of type pt on s attacks (not a pawn)
+template<PieceType Pt>
+inline BB attacks(const View& v, Square s) {
+    if constexpr (Pt == KNIGHT)
+        return lanes_to_squares(0xFFULL, StepLaneOf[0][s].data());
+    else if constexpr (Pt == KING)
+        return lanes_to_squares(0xFFULL << 16, StepLaneOf[1][s].data());
+    else if constexpr (Pt == BISHOP)
+        return slider_squares(v.bv, s, 0xFFFFFFFF00000000ULL);
+    else if constexpr (Pt == ROOK)
+        return slider_squares(v.bv, s, 0x00000000FFFFFFFFULL);
+    else
+        return slider_squares(v.bv, s, ~0ULL);
+}
+
+constexpr BB Rank2 = 0xFF00ULL, Rank3 = 0xFF0000ULL, Rank6 = 0xFF0000000000ULL,
+             Rank7 = 0xFF000000000000ULL;
+constexpr BB FileA = 0x0101010101010101ULL, FileH = FileA << 7;
+
+template<Direction D>
+constexpr BB shift(BB b) {
+    return D == NORTH         ? b << 8
+         : D == SOUTH         ? b >> 8
+         : D == NORTH_EAST    ? (b & ~FileH) << 9
+         : D == NORTH_WEST    ? (b & ~FileA) << 7
+         : D == SOUTH_EAST    ? (b & ~FileH) >> 7
+         : D == SOUTH_WEST    ? (b & ~FileA) >> 9
+                              : 0;
+}
+
+template<Direction offset>
+inline Move* splat_pawn_moves(Move* moveList, BB to_bb) {
+    const __m128i toSquares =
+      _mm_cvtepi8_epi16(_mm512_castsi512_si128(_mm512_maskz_compress_epi8(to_bb, AllSquares)));
+    const __m128i fromSquares = _mm_subs_epi16(toSquares, _mm_set1_epi16(offset));
+    const __m128i moves       = _mm_or_si128(_mm_slli_epi16(fromSquares, Move::FromSqShift),
+                                             _mm_slli_epi16(toSquares, Move::ToSqShift));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(moveList), moves);
+    return moveList + popcount(to_bb);
+}
+
+inline Move* splat_moves(Move* moveList, Square from, BB to_bb) {
+    const __m512i fromVec = _mm512_set1_epi16(Move(from, SQUARE_ZERO).raw());
+    const __m512i toSquares =
+      _mm512_cvtepi8_epi16(_mm512_castsi512_si256(_mm512_maskz_compress_epi8(to_bb, AllSquares)));
+    const __m512i moves = _mm512_or_si512(fromVec, _mm512_slli_epi16(toSquares, Move::ToSqShift));
+    _mm512_storeu_si512(moveList, moves);
+    return moveList + popcount(to_bb);
+}
+
+template<GenType Type, Direction D, bool Enemy>
+Move* make_promotions(Move* moveList, [[maybe_unused]] Square to) {
+
+    constexpr bool          all  = Type == EVASIONS || Type == NON_EVASIONS;
+    [[maybe_unused]] Square from = to - D;
+
+    if constexpr (Type == CAPTURES || all)
+        *moveList++ = Move::make<PROMOTION>(from, to, QUEEN);
+
+    if constexpr ((Type == CAPTURES && Enemy) || (Type == QUIETS && !Enemy) || all)
+    {
+        *moveList++ = Move::make<PROMOTION>(from, to, ROOK);
+        *moveList++ = Move::make<PROMOTION>(from, to, BISHOP);
+        *moveList++ = Move::make<PROMOTION>(from, to, KNIGHT);
+    }
+    return moveList;
+}
+
+template<Color Us, GenType Type>
+Move* pawn_moves(const Position& pos, const View& v, Move* moveList, BB target, BB checkers) {
+
+    constexpr Color     Them     = ~Us;
+    constexpr BB        TRank7BB = (Us == WHITE ? Rank7 : Rank2);
+    constexpr BB        TRank3BB = (Us == WHITE ? Rank3 : Rank6);
+    constexpr Direction Up       = pawn_push(Us);
+    constexpr Direction UpRight  = (Us == WHITE ? NORTH_EAST : SOUTH_WEST);
+    constexpr Direction UpLeft   = (Us == WHITE ? NORTH_WEST : SOUTH_EAST);
+
+    const BB emptySquares = ~v.occ;
+    const BB enemies      = Type == EVASIONS ? checkers : v.col[Them];
+
+    const BB pawns       = v.pieces(Us, PAWN);
+    const BB pawnsOn7    = pawns & TRank7BB;
+    const BB pawnsNotOn7 = pawns & ~TRank7BB;
+
+    if constexpr (Type != CAPTURES)
+    {
+        BB b1 = shift<Up>(pawnsNotOn7) & emptySquares;
+        BB b2 = shift<Up>(b1 & TRank3BB) & emptySquares;
+
+        if constexpr (Type == EVASIONS)
+        {
+            b1 &= target;
+            b2 &= target;
+        }
+        moveList = splat_pawn_moves<Up>(moveList, b1);
+        moveList = splat_pawn_moves<Up + Up>(moveList, b2);
+    }
+
+    if (pawnsOn7)
+    {
+        BB b1 = shift<UpRight>(pawnsOn7) & enemies;
+        BB b2 = shift<UpLeft>(pawnsOn7) & enemies;
+        BB b3 = shift<Up>(pawnsOn7) & emptySquares;
+
+        if constexpr (Type == EVASIONS)
+            b3 &= target;
+
+        while (b1)
+            moveList = make_promotions<Type, UpRight, true>(moveList, Square(pop_lsb(b1)));
+        while (b2)
+            moveList = make_promotions<Type, UpLeft, true>(moveList, Square(pop_lsb(b2)));
+        while (b3)
+            moveList = make_promotions<Type, Up, false>(moveList, Square(pop_lsb(b3)));
+    }
+
+    if constexpr (Type == CAPTURES || Type == EVASIONS || Type == NON_EVASIONS)
+    {
+        BB b1 = shift<UpRight>(pawnsNotOn7) & enemies;
+        BB b2 = shift<UpLeft>(pawnsNotOn7) & enemies;
+
+        moveList = splat_pawn_moves<UpRight>(moveList, b1);
+        moveList = splat_pawn_moves<UpLeft>(moveList, b2);
+
+        if (pos.ep_square() != SQ_NONE)
+        {
+            // An en passant capture cannot resolve a discovered check
+            if (Type == EVASIONS && (target & sq_bb(pos.ep_square() + Up)))
+                return moveList;
+
+            b1 = 0;
+            for (const i8* t = PawnAttTo[Them][pos.ep_square()].data(); *t >= 0; ++t)
+                b1 |= sq_bb(Square(*t));
+            b1 &= pawnsNotOn7;
+            while (b1)
+                *moveList++ = Move::make<EN_PASSANT>(Square(pop_lsb(b1)), pos.ep_square());
+        }
+    }
+    return moveList;
+}
+
+template<Color Us, PieceType Pt>
+Move* piece_moves(const View& v, Move* moveList, BB target) {
+    BB bb = v.pieces(Us, Pt);
+    while (bb)
+    {
+        const Square from = Square(pop_lsb(bb));
+        moveList          = splat_moves(moveList, from, attacks<Pt>(v, from) & target);
+    }
+    return moveList;
+}
+
+template<Color Us, GenType Type>
+Move* generate_all(const Position& pos, Move* moveList) {
+
+    const View         v(pos.raw_board());
+    const Square       ksq = pos.square<KING>(Us);
+    BB                 checkers = 0;
+
+    if (Type != EVASIONS || pos.checkers() == 1)
+    {
+        BB target;
+        if constexpr (Type == EVASIONS)
+        {
+            const Square chk = pos.checker_sq(0);
+            checkers         = sq_bb(chk);
+            // Stockfish's between_bb(ksq, chk): the squares between, plus chk
+            target           = sq_bb(chk);
+            const int d      = DirTo[ksq][chk];
+            if (d >= 0)
+                for (const i8* r = ray(ksq, d); *r != chk; ++r)
+                    target |= sq_bb(Square(*r));
+        }
+        else
+            target = Type == NON_EVASIONS ? ~v.col[Us] : Type == CAPTURES ? v.col[~Us] : ~v.occ;
+
+        moveList = pawn_moves<Us, Type>(pos, v, moveList, target, checkers);
+        moveList = piece_moves<Us, KNIGHT>(v, moveList, target);
+        moveList = piece_moves<Us, BISHOP>(v, moveList, target);
+        moveList = piece_moves<Us, ROOK>(v, moveList, target);
+        moveList = piece_moves<Us, QUEEN>(v, moveList, target);
+    }
+
+    const BB kt = Type == EVASIONS     ? ~v.col[Us]
+                : Type == NON_EVASIONS ? ~v.col[Us]
+                : Type == CAPTURES     ? v.col[~Us]
+                                       : ~v.occ;
+    moveList = splat_moves(moveList, ksq, attacks<KING>(v, ksq) & kt);
+
+    if ((Type == QUIETS || Type == NON_EVASIONS) && pos.can_castle(Us & ANY_CASTLING))
+        for (CastlingRights cr : {Us & KING_SIDE, Us & QUEEN_SIDE})
+            if (!pos.castling_impeded(cr) && pos.can_castle(cr))
+                *moveList++ = Move::make<CASTLING>(ksq, pos.castling_rook_square(cr));
+
+    return moveList;
+}
+
+}  // namespace Sq
+#endif  // MB_SQORDER
+
 }  // namespace
 
 
@@ -423,8 +658,13 @@ Move* generate(const Position& pos, Move* moveList) {
     assert((Type == EVASIONS) == bool(pos.checkers()));
 
     Color us   = pos.side_to_move();
+#ifdef MB_SQORDER
+    Move* last = us == WHITE ? Sq::generate_all<WHITE, Type>(pos, moveList)
+                             : Sq::generate_all<BLACK, Type>(pos, moveList);
+#else
     Move* last = us == WHITE ? generate_all<WHITE, Type>(pos, moveList)
                              : generate_all<BLACK, Type>(pos, moveList);
+#endif
 #ifdef MB_CANONICAL_ORDER
     std::sort(moveList, last, [](Move a, Move b) { return a.raw() < b.raw(); });
 #endif

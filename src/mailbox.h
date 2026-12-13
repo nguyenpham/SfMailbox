@@ -494,6 +494,47 @@ alignas(64) inline constexpr auto StepLesser = []() {
 }();
 #endif
 
+#ifdef MB_SIMD
+// Lane tables for the square-order move generator (src/movegen.cpp, MB_SQORDER).
+// They turn the lanes of a gather back into a 64-bit set of squares made in
+// registers (a vpermi2b with the lane mask as bytes); they hold ray and step
+// data of the mailbox, no sets of squares.
+// StepLaneOf[k][s][t]: the lane of square t in StepIdx[s] for the knight
+// (k = 0, lanes 0..7) or the king (k = 1, lanes 16..23), or 0x40
+alignas(64) inline constexpr auto StepLaneOf = []() {
+    std::array<std::array<std::array<u8, SQUARE_NB>, SQUARE_NB>, 2> t{};
+    for (int s = 0; s < 64; ++s)
+    {
+        for (int i = 0; i < 64; ++i)
+            t[0][s][i] = t[1][s][i] = 0x40;
+        for (int n = 0; KnightTo[s][n] >= 0; ++n)
+            t[0][s][KnightTo[s][n]] = u8(n);
+        for (int n = 0; KingTo[s][n] >= 0; ++n)
+            t[1][s][KingTo[s][n]] = u8(16 + n);
+    }
+    return t;
+}();
+
+// Lane mask -> square set: the lanes in 'lanes' of a gather whose lane index
+// table is 'laneOf' (RayLaneOf[s] or StepLaneOf[k][s])
+inline u64 lanes_to_squares(u64 lanes, const u8* laneOf) {
+    const __m512i v = _mm512_permutex2var_epi8(_mm512_movm_epi8(lanes), _mm512_load_si512(laneOf),
+                                               _mm512_setzero_si512());
+    return _mm512_test_epi8_mask(v, v);
+}
+
+// The squares a slider on s attacks along the rays in 'dirs' (lane mask of
+// rays: rook 0x00000000FFFFFFFF, bishop 0xFFFFFFFF00000000), board bv:
+// the ray gather of fronts(), every lane up to and including each front
+inline u64 slider_squares(const __m512i& bv, Square s, u64 dirs) {
+    const __m512i   g     = _mm512_permutex2var_epi8(bv, _mm512_loadu_si512(Rays[s].data()),
+                                                     _mm512_set1_epi8(char(OFFBOARD)));
+    const __mmask64 k     = _mm512_test_epi8_mask(g, g);
+    const __mmask64 first = k & ~(k - 0x0101010101010101ULL);
+    return lanes_to_squares((first | (first - 0x0101010101010101ULL)) & dirs, RayLaneOf[s].data());
+}
+#endif
+
 // True when a, b and c lie on one rank, file or diagonal (a != b, a != c)
 inline bool on_line(Square a, Square b, Square c) {
     return LineId[a][b] >= 0 && LineId[a][b] == LineId[a][c];
