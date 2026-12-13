@@ -61,6 +61,14 @@ scalar, canonical, debug, and the baseline), and `python tests/verify.py` checks
   unmade, how often check is tested, the same-tree search profile, and why perft is at par while the search
   is not.
 
+## Authors
+
+- **Nguyen Pham** ([nguyenpham](https://github.com/nguyenpham)): the idea, direction, review and testing.
+- **Claude** (Anthropic's AI model, working in Claude Code): co-author of the code, the test tools
+  and the documentation, working with Nguyen Pham.
+
+Stockfish itself, which this project is built on, is by the Stockfish developers (see below).
+
 ## Licence
 
 GPL v3, as Stockfish ([LICENSE](LICENSE)). Stockfish is by the Stockfish developers: see
