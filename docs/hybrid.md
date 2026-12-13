@@ -83,3 +83,17 @@ costs part of that back. Move generation was the largest item and closes almost 
 | (default, SIMD build) | `MB_HYBRID` on |
 | `-DMB_NO_HYBRID` | the plain SIMD mailbox of `main` |
 | `-DMB_NO_SIMD` | the scalar mailbox (no hybrid: it needs the board register) |
+
+## 6. Match result (2026-12-14)
+
+10+0.1, 1 thread, Hash 16 MB, UHO_4060_v4, `timemargin=100`, 2,000 games against SF19 (the same
+command as results.md §4.2):
+
+| build | bench speed vs SF19 (same tree) | W / L / D | pentanomial | Elo vs SF19 | nElo |
+|---|---|---|---|---|---|
+| main 0106a23 (strict mailbox, for comparison) | 0.85 (other tree) | 527 / 563 / 910 | `[0, 230, 577, 192, 1]` | −6.3 ± 7.0 | −13.6 ± 15.2 |
+| sqorder 57f3b93 (strict mailbox, SF19's tree) | 0.916 | 502 / 561 / 937 | `[1, 242, 572, 185, 0]` | −10.3 ± 7.1 | −22.2 ± 15.2 |
+| **hybrid H3 8795fe9** | 0.938 | 491 / 547 / 962 | `[0, 231, 596, 171, 2]` | **−9.7 ± 6.9** | −21.6 ± 15.2 |
+
+All three are within one error bar of each other. The hybrid is a hybrid (it uses Stockfish's bitboard
+tables), so it is reported here and not as the mailbox result; it is not merged.
