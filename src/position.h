@@ -101,6 +101,10 @@ struct StateInfo {
     u8     nChanged;
     Square changedSq[4];
     Square blocker[COLOR_NB][Mailbox::DIR_NB];
+    // The same as per-square flags: bit c of blockerAt[s] when s is one of
+    // blocker[c][] (valid for the colours in blockersValid), so is_blocker()
+    // is one byte load instead of the king square, DirTo and blocker loads
+    alignas(64) u8 blockerAt[SQUARE_NB];
 
     // SIMD mailbox: Stockfish's check squares, computed on first use
     // (Position::gives_direct_check) when checkSqValid is 0: checkSq[s] has bit
@@ -279,6 +283,7 @@ class Position {
     void scan_blocker(Color c, Square ksq, int d) const;
     void update_blockers_after_move(Color c, const Square* changed, int n) const;
     void compute_blockers(Color c) const;
+    void set_blocker_flags(Color c) const;
     int  pinners_of(Color c, Square* out) const;
     void compute_checkers() const;
     void compute_checkers_if_unknown() const;
@@ -441,8 +446,9 @@ inline const Square* Position::blockers(Color c) const {
 }
 
 inline bool Position::is_blocker(Color c, Square s) const {
-    const int d = Mailbox::DirTo[square<KING>(c)][s];
-    return d >= 0 && blockers(c)[d] == s;
+    if (!(st->blockersValid & (1 << c)))
+        compute_blockers(c);
+    return (st->blockerAt[s] >> c) & 1;
 }
 
 inline Key Position::key() const { return adjust_key50(st->key); }

@@ -524,6 +524,8 @@ void Position::set_check_info() const {
 
     update_slider_blockers(WHITE);
     update_slider_blockers(BLACK);
+    set_blocker_flags(WHITE);
+    set_blocker_flags(BLACK);
     st->blockersValid = 3;
     st->checkSqValid  = 0;
 }
@@ -816,7 +818,28 @@ void Position::compute_blockers(Color c) const {
         update_blockers_after_move(c, st->changedSq, st->nChanged);
     else
         update_slider_blockers(c);
+    set_blocker_flags(c);
     st->blockersValid |= u8(1 << c);
+}
+
+// st->blockerAt from st->blocker[c] (bit c only)
+void Position::set_blocker_flags(Color c) const {
+#ifdef MB_SIMD
+    // In a register: clear bit c everywhere, then a masked byte add of the bit
+    // on each blocker square (one store, no byte stores to forward)
+    const __m512i bit = _mm512_set1_epi8(char(1 << c));
+    __m512i       v   = _mm512_andnot_si512(bit, _mm512_load_si512(st->blockerAt));
+    for (int d = 0; d < DIR_NB; ++d)
+        if (st->blocker[c][d] != SQ_NONE)
+            v = _mm512_mask_add_epi8(v, __mmask64(1ULL << st->blocker[c][d]), v, bit);
+    _mm512_store_si512(st->blockerAt, v);
+#else
+    for (int s = 0; s < SQUARE_NB; ++s)
+        st->blockerAt[s] &= u8(~(1 << c));
+    for (int d = 0; d < DIR_NB; ++d)
+        if (st->blocker[c][d] != SQ_NONE)
+            st->blockerAt[st->blocker[c][d]] |= u8(1 << c);
+#endif
 }
 
 // Writes the sliders of colour ~c that pin a piece of colour c to king c
@@ -3014,6 +3037,11 @@ bool Position::pos_is_ok() const {
                     scan_blocker(c, square<KING>(c), d);
                 if (std::memcmp(saved[c], st->blocker[c], sizeof(saved[c])))
                     assert(0 && "pos_is_ok: Blockers");
+                // the per-square flags against the list
+                for (Square sq = SQ_A1; sq <= SQ_H8; ++sq)
+                    if (bool((st->blockerAt[sq] >> c) & 1)
+                        != (std::find(saved[c], saved[c] + DIR_NB, sq) != saved[c] + DIR_NB))
+                        assert(0 && "pos_is_ok: Blocker flags");
             }
     }
 
