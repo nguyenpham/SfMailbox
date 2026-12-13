@@ -27,6 +27,7 @@
 #include "movegen.h"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cstring>
 #include <initializer_list>
@@ -347,6 +348,56 @@ Move* generate_moves(const Position& pos, Move* moveList, const u8* evTarget) {
 }
 
 
+#if defined(MB_SIMD) && !defined(MB_NO_ATT)
+// Quiet moves of the knights, bishops, rooks, queens and the king from the
+// attack table: a piece's targets are the empty squares whose entry has its
+// slot bit (two 16-bit lane tests), packed with one compress of the square
+// numbers and written with one masked store.
+template<Color Us, GenType Type>
+Move* pieces_from_table(const Position& pos, Move* moveList) {
+    alignas(64) static constexpr auto Iota = []() {
+        std::array<u8, 64> t{};
+        for (int i = 0; i < 64; ++i)
+            t[i] = u8(i);
+        return t;
+    }();
+    const u16*    att   = pos.attacks(Us);
+    const __m512i lo    = _mm512_load_si512(att), hi = _mm512_load_si512(att + 32);
+    const __m512i bv    = _mm512_loadu_si512(pos.raw_board());
+    const u64     empty = _mm512_testn_epi8_mask(bv, bv);
+    const u64     black = _mm512_test_epi8_mask(bv, _mm512_set1_epi8(8));
+    // QUIETS: the empty squares; CAPTURES: the enemy pieces
+    const u64     want  = Type == QUIETS ? empty : Us == WHITE ? black : ~empty & ~black;
+    const __m512i iota  = _mm512_load_si512(Iota.data());
+    for (PieceType pt : {KNIGHT, BISHOP, ROOK, QUEEN, KING})
+    {
+        const Piece   pc = make_piece(Us, pt);
+        const Square* sq = pos.squares(pc);
+        for (int i = 0, n = pos.count(pc); i < n; ++i)
+        {
+            const Square  from = sq[i];
+            const __m512i bit  = _mm512_set1_epi16(short(1 << pos.slot_of(from)));
+            const u64     t    = (u64(_mm512_test_epi16_mask(lo, bit)) | u64(_mm512_test_epi16_mask(hi, bit)) << 32)
+                           & want;
+            if constexpr (Type == CAPTURES)
+            {
+                // usually 0-2 targets: a bit loop
+                for (u64 x = t; x; x &= x - 1)
+                    *moveList++ = Move(from, Square(__builtin_ctzll(x)));
+                continue;
+            }
+            const int     k    = __builtin_popcountll(t);
+            const __m512i tos  = _mm512_maskz_compress_epi8(t, iota);
+            const __m512i mv   = _mm512_add_epi16(_mm512_cvtepu8_epi16(_mm512_castsi512_si256(tos)),
+                                                  _mm512_set1_epi16(short(from << 6)));
+            _mm512_mask_storeu_epi16(moveList, __mmask32((1ULL << k) - 1), mv);
+            moveList += k;
+        }
+    }
+    return moveList;
+}
+#endif
+
 template<Color Us, GenType Type>
 Move* generate_all(const Position& pos, Move* moveList) {
 
@@ -402,6 +453,16 @@ Move* generate_all(const Position& pos, Move* moveList) {
         }
         else
 #endif
+#if defined(MB_SIMD) && !defined(MB_NO_ATT) && defined(MB_ATT_QUIETS)
+        if constexpr (Type == QUIETS)
+            moveList = pieces_from_table<Us, QUIETS>(pos, moveList);
+        else
+#endif
+#if defined(MB_SIMD) && !defined(MB_NO_ATT) && defined(MB_ATT_CAPTURES)
+        if constexpr (Type == CAPTURES)
+            moveList = pieces_from_table<Us, CAPTURES>(pos, moveList);
+        else
+#endif
         {
         moveList = generate_moves<Us, Type, KNIGHT>(pos, moveList, evTarget);
         moveList = generate_moves<Us, Type, BISHOP>(pos, moveList, evTarget);
@@ -411,6 +472,16 @@ Move* generate_all(const Position& pos, Move* moveList) {
     }
 
     // King moves. SF: attacks_bb<KING>(ksq) & (Type == EVASIONS ? ~pieces(Us) : target)
+#if defined(MB_SIMD) && !defined(MB_NO_ATT) && defined(MB_ATT_QUIETS)
+    if constexpr (Type == QUIETS)
+        ;  // done by pieces_from_table
+    else
+#endif
+#if defined(MB_SIMD) && !defined(MB_NO_ATT) && defined(MB_ATT_CAPTURES)
+    if constexpr (Type == CAPTURES)
+        ;  // done by pieces_from_table
+    else
+#endif
 #ifdef MB_SIMD
     if constexpr (Type != EVASIONS)
         moveList = step_moves_simd<Us, Type, 16>(pos.raw_board(), ksq, moveList);

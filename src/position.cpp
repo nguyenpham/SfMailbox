@@ -522,10 +522,8 @@ void Position::set_castling_right(Color c, Square rfrom) {
 // and check squares; check squares are tested on demand in SfMailbox).
 void Position::set_check_info() const {
 
-    update_slider_blockers(WHITE);
+    update_slider_blockers(WHITE);  // (they set blockerAt too)
     update_slider_blockers(BLACK);
-    set_blocker_flags(WHITE);
-    set_blocker_flags(BLACK);
     st->blockersValid = 3;
     st->checkSqValid  = 0;
 }
@@ -763,13 +761,25 @@ void Position::update_slider_blockers(Color c) const {
     const u64 hit = sn & (f2 - f1) & ~f1;  // snipers strictly between f1 and f2
     // per ray: high bit set when the ray's byte of hit is non-zero
     const u64 any = (hit | ((hit & ~High) + ~High)) & High;
-    alignas(8) u8 sq[8];
-    _mm_storel_epi64((__m128i*) sq, _mm512_castsi512_si128(_mm512_maskz_compress_epi8(f1, idx)));
-    for (int d = 0; d < DIR_NB; ++d)
-        st->blocker[c][d] = (any >> (8 * d + 7)) & 1 ? Square(sq[d]) : SQ_NONE;
+    // The blocker lane of each ray that has one (0xFF bytes from the high
+    // bits: each byte of any >> 7 is 0 or 1, so the product has no carries)
+    const u64 sel = f1 & ((any >> 7) * 0xFF);
+    // blocker[c][d]: without a compress (slow on Zen): the selected lane's
+    // square summed per ray (SAD), narrowed to bytes, SQ_NONE where none
+    const __m512i   selv = _mm512_movm_epi8(sel);
+    const __mmask8  has  = _mm512_test_epi64_mask(selv, selv);
+    const __m128i   sqs  = _mm512_cvtepi64_epi8(_mm512_sad_epu8(_mm512_maskz_mov_epi8(sel, idx), _mm512_setzero_si512()));
+    static_assert(sizeof(Square) == 1 && sizeof(st->blocker[c]) == 8);
+    _mm_storel_epi64((__m128i*) st->blocker[c], _mm_mask_mov_epi8(_mm_set1_epi8(char(SQ_NONE)), has, sqs));
+    // blockerAt bit c: the selected lanes mapped back to squares
+    const __m512i   sqv = _mm512_permutex2var_epi8(selv, _mm512_load_si512(RayLaneOf[ksq].data()), _mm512_setzero_si512());
+    const __m512i   bit = _mm512_set1_epi8(char(1 << c));
+    _mm512_store_si512(st->blockerAt, _mm512_or_si512(_mm512_andnot_si512(bit, _mm512_load_si512(st->blockerAt)),
+                                                      _mm512_and_si512(sqv, bit)));
 #else
     for (int d = 0; d < DIR_NB; ++d)
         scan_blocker(c, ksq, d);
+    set_blocker_flags(c);
 #endif
 }
 
@@ -790,7 +800,14 @@ void Position::update_blockers_after_move(Color c, const Square* changed, int n)
         if (any)
             update_slider_blockers(c);
         else
+        {
             std::memcpy(st->blocker[c], st->previous->blocker[c], sizeof(st->blocker[c]));
+            // bit c of the flags from the previous state too
+            const __m512i bit = _mm512_set1_epi8(char(1 << c));
+            _mm512_store_si512(st->blockerAt,
+                               _mm512_ternarylogic_epi32(bit, _mm512_load_si512(st->previous->blockerAt),
+                                                         _mm512_load_si512(st->blockerAt), 0xCA));
+        }
         return;
     }
 #endif
@@ -806,6 +823,7 @@ void Position::update_blockers_after_move(Color c, const Square* changed, int n)
     }
     for (; dirs; dirs &= dirs - 1)
         scan_blocker(c, ksq, __builtin_ctz(dirs));
+    set_blocker_flags(c);
 }
 
 // Computes blocker[c] of the current state on first use (see StateInfo):
@@ -817,8 +835,7 @@ void Position::compute_blockers(Color c) const {
     if (!(st->blockersFull & (1 << c)) && prev && (prev->blockersValid & (1 << c)))
         update_blockers_after_move(c, st->changedSq, st->nChanged);
     else
-        update_slider_blockers(c);
-    set_blocker_flags(c);
+        update_slider_blockers(c);  // both set blockerAt bit c too
     st->blockersValid |= u8(1 << c);
 }
 
@@ -2392,10 +2409,17 @@ bool Position::see_ge(Move m, int threshold) const {
     // attacks 'to', and no enemy slider stands behind 'from' on the line
     // from 'to' (an X-ray once 'from' is vacated): the move is safe, as the
     // full exchange below would find (the opponent has no recapture)
+#ifdef MB_ATT_SEE_FORCE
+    if (true)
+    {
+        const Color them = ~sideToMove;
+        if (!attacks(them)[to])
+#else
     if (st->attValid)
     {
         const Color them = ~sideToMove;
         if (!st->att[them][to])
+#endif
         {
             const u16 xs = st->att[them][from] & slider_slots(them);
             if (!xs)
