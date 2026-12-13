@@ -39,6 +39,7 @@ Contents:
 | H1 | `see_ge` | Stockfish's SEE line for line on a `View`; Stockfish's blockers and pinners of a king made with bitboards only when the exchange needs them (at most once per colour per call) |
 | H1 | `attacked_by`, `attackers_of` | `View::attacked` / `View::attackers_to` (castling, king moves in `legal`, the checkers) |
 | H2 | move generation | Stockfish 19's generator (`Hy::generate_all` in src/movegen.cpp): pawn pushes and captures by shifts, piece moves from the tables, the moves written with Stockfish's AVX-512 "splat" stores |
+| H3 | `is_blocker` | `StateInfo::blockerBB[c]`, the mailbox's lazily made blocker list of king c as one set (made with it), so `is_blocker` (in `legal`, `gives_check`) is one bit test |
 
 ## 3. Measuring
 
@@ -59,7 +60,18 @@ the other jobs of the PC paused where possible. "main" = this branch with `-DMB_
 | main (`-DMB_NO_HYBRID`) | 1.000 |
 | H1: SEE, attacked_by, attackers_of | 0.998 |
 | H2: + move generation | **1.047** |
-| SF19 | 1.108-1.115 |
+| H3: + blocker set | 1.043 (best runs 1.066; neutral within the noise) |
+| SF19 | 1.107-1.115 |
+
+**Release builds.** The hybrid generator produces Stockfish's move order, so the hybrid's
+release build searches **exactly Stockfish 19's release tree** (bench 2,497,913 nodes; `main`
+searches another, 1,900,798). Release against SF19, pinned, 16 rounds: **0.950** (best runs
+0.930). `main` is 0.82-0.83 of SF19 per node (on its own tree).
+
+**Where the rest is** (H3 against SF19, canonical, 3 + 3 profiles of `bench 16 1 16`, samples in
+the engine 13,064 against 11,995 before H3): no single large item is left. `legal` and
+`gives_check` (about +1.5 % each), SEE (+1 %), `do_move` with the threat-feature updates
+(+2 %), each made of several small costs (the `View`, the lazy blockers and check squares).
 
 H1 alone gave nothing: SEE was about 1.5 % of the gap (speed-analysis.md §3) and the `View`
 costs part of that back. Move generation was the largest item and closes almost half of the gap.

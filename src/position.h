@@ -102,6 +102,9 @@ struct StateInfo {
     u8     nChanged;
     Square changedSq[4];
     Square blocker[COLOR_NB][Mailbox::DIR_NB];
+#ifdef MB_HYBRID
+    u64 blockerBB[COLOR_NB];  // hybrid: the same blockers as a set of squares
+#endif
 
     // SIMD mailbox: Stockfish's check squares, computed on first use
     // (Position::gives_direct_check) when checkSqValid is 0: checkSq[s] has bit
@@ -245,6 +248,9 @@ class Position {
     void scan_blocker(Color c, Square ksq, int d) const;
     void update_blockers_after_move(Color c, const Square* changed, int n) const;
     void compute_blockers(Color c) const;
+#ifdef MB_HYBRID
+    void set_blocker_bb(Color c) const;
+#endif
     int  pinners_of(Color c, Square* out) const;
     void compute_checkers() const;
     void compute_checkers_if_unknown() const;
@@ -391,8 +397,14 @@ inline const Square* Position::blockers(Color c) const {
 }
 
 inline bool Position::is_blocker(Color c, Square s) const {
+#ifdef MB_HYBRID
+    if (!(st->blockersValid & (1 << c)))
+        compute_blockers(c);
+    return (st->blockerBB[c] >> s) & 1;
+#else
     const int d = Mailbox::DirTo[square<KING>(c)][s];
     return d >= 0 && blockers(c)[d] == s;
+#endif
 }
 
 inline Key Position::key() const { return adjust_key50(st->key); }

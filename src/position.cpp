@@ -518,6 +518,10 @@ void Position::set_check_info() const {
     update_slider_blockers(WHITE);
     update_slider_blockers(BLACK);
     st->blockersValid = 3;
+#ifdef MB_HYBRID
+    set_blocker_bb(WHITE);
+    set_blocker_bb(BLACK);
+#endif
     st->checkSqValid  = 0;
 }
 
@@ -791,7 +795,24 @@ void Position::compute_blockers(Color c) const {
     else
         update_slider_blockers(c);
     st->blockersValid |= u8(1 << c);
+#ifdef MB_HYBRID
+    set_blocker_bb(c);
+#endif
 }
+
+#ifdef MB_HYBRID
+// Hybrid: blockerBB[c], the squares of blocker[c] as one set (SQ_NONE = 64
+// adds nothing), so that is_blocker is one bit test
+void Position::set_blocker_bb(Color c) const {
+    u64 b = 0;
+    for (int d = 0; d < DIR_NB; ++d)
+    {
+        const unsigned q = st->blocker[c][d];
+        b |= (1ULL << (q & 63)) & (0ULL - u64(q < 64));
+    }
+    st->blockerBB[c] = b;
+}
+#endif
 
 // Writes the sliders of colour ~c that pin a piece of colour c to king c
 // (Stockfish: st->pinners[~c]); returns how many. Every sniper behind a
