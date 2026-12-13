@@ -1,0 +1,73 @@
+# Hybrid: Stockfish's bitboard tables on the SIMD mailbox (branch `hybrid`)
+
+The owner's question (2026-12-13): with AVX-512 the whole board fits in registers, so the
+mailbox could work like bitboards: precompute tables and use bit operations instead of scanning
+squares, copying most of what bitboard engines do.
+
+This branch does that on purpose, and so it is **not the mailbox result**: it breaks rule 1 of
+[design.md](design.md) (no LineBB / BetweenBB / magic tables). Its job is to measure how much of
+the speed gap to Stockfish 19 comes from the bitboard tables alone. The strict mailbox work goes
+on in `main` (and `attack-tables`, a negative result: [attack-tables.md](attack-tables.md)).
+
+Contents:
+
+1. What stays a mailbox, what is bitboard
+2. The pieces
+3. Measuring
+4. Results by step
+5. Build switches
+
+---
+
+## 1. What stays a mailbox, what is bitboard
+
+* **The position keeps no bitboards.** Its board is still the 65-byte mailbox (`board[64]` =
+  OFFBOARD sentinel), with the piece lists; `do_move` / `undo_move` are unchanged.
+* **Sets of squares are made on the fly** from the board register: in the AVX-512 build the 64
+  board bytes are one zmm, and one compare gives a 64-bit set:
+  `occupied = vptestmb(v, v)`, `black = vptestmb(v, 8)`, `knights = vpcmpeqb(v & 7, KNIGHT)`.
+  `Hybrid::View` (src/hybrid.h) makes the occupancy, both colours and the six piece types,
+  about ten instructions, when a function needs them.
+* **Stockfish's tables** are used on those sets (src/hybrid.cpp, made at start-up):
+  `PseudoAtt`, `PawnAtt`, `LineBB`, `BetweenBB` and the PEXT-indexed slider tables (Zen 4/5 run
+  PEXT in one cycle).
+
+## 2. The pieces
+
+| step | where | what |
+|---|---|---|
+| H1 | `see_ge` | Stockfish's SEE line for line on a `View`; Stockfish's blockers and pinners of a king made with bitboards only when the exchange needs them (at most once per colour per call) |
+| H1 | `attacked_by`, `attackers_of` | `View::attacked` / `View::attackers_to` (castling, king moves in `legal`, the checkers) |
+| H2 | move generation | Stockfish 19's generator (`Hy::generate_all` in src/movegen.cpp): pawn pushes and captures by shifts, piece moves from the tables, the moves written with Stockfish's AVX-512 "splat" stores |
+
+## 3. Measuring
+
+All speeds are on the **same tree**: the canonical builds (`-DMB_CANONICAL_ORDER`, every move
+list sorted), which search exactly Stockfish 19's tree (bench 2,331,920 nodes) whatever order
+a generator produces. (The release builds differ in move order: the hybrid generator gives
+Stockfish's order, not the mailbox's, so their release trees differ and cycles per node of the
+release builds do not compare; see [testing.md](testing.md) §4.1 "Same tree first".)
+
+`tests/bench_rr.py`, `bench 16 1 13`, pinned to CPUs 4-5 (`BENCH_AFFINITY=0x30`), 16 rounds,
+the other jobs of the PC paused where possible. "main" = this branch with `-DMB_NO_HYBRID`
+(the code of `main`), SF19 = `out/sfbb-canon.exe`.
+
+## 4. Results by step
+
+| build (canonical) | speed vs main |
+|---|---|
+| main (`-DMB_NO_HYBRID`) | 1.000 |
+| H1: SEE, attacked_by, attackers_of | 0.998 |
+| H2: + move generation | **1.047** |
+| SF19 | 1.108-1.115 |
+
+H1 alone gave nothing: SEE was about 1.5 % of the gap (speed-analysis.md §3) and the `View`
+costs part of that back. Move generation was the largest item and closes almost half of the gap.
+
+## 5. Build switches
+
+| switch | effect |
+|---|---|
+| (default, SIMD build) | `MB_HYBRID` on |
+| `-DMB_NO_HYBRID` | the plain SIMD mailbox of `main` |
+| `-DMB_NO_SIMD` | the scalar mailbox (no hybrid: it needs the board register) |

@@ -175,6 +175,10 @@ static std::array<Move, 8192> cuckooMove;
 // Initializes at startup the various arrays used to compute hash keys
 void Position::init() {
 
+#ifdef MB_HYBRID
+    Hybrid::init();
+#endif
+
     PRNG rng(1070372);
 
     for (Piece pc : Pieces)
@@ -864,13 +868,22 @@ bool Position::attacked_on_board(const PieceArray& bd, Color c, Square s) const 
 
 // Whether square s is attacked by colour c (SF: attackers_to_exist(s, pieces(), c))
 bool Position::attacked_by(Color c, Square s) const {
+#ifdef MB_HYBRID
+    const Hybrid::View v(board.data());
+    return v.attacked(s, v.occ, c);
+#else
     return attacked_on_board(board, c, s);
+#endif
 }
 
 // Same, with the square 'vacated' treated as empty
 // (SF: attackers_to_exist(s, pieces() ^ vacated, c), used for king moves)
 bool Position::attacked_by(Color c, Square s, Square vacated) const {
 
+#ifdef MB_HYBRID
+    const Hybrid::View v(board.data());
+    return v.attacked(s, vacated == SQ_NONE ? v.occ : v.occ ^ Hybrid::sq_bb(vacated), c);
+#endif
 #ifdef MB_SIMD
     const BoardVec bv = board_vec(board.data());
     return stepper_attacks_simd(bv, c, s) || slider_attacks_simd(bv, c, s, vacated);
@@ -899,6 +912,16 @@ bool Position::attacked_by(Color c, Square s, Square vacated) const {
 // SF: attackers_to(s) & pieces(c)
 int Position::attackers_of(Color c, Square s, Square* out) const {
 
+#ifdef MB_HYBRID
+    {
+        const Hybrid::View v(board.data());
+        Hybrid::BB         b = v.attackers_to(s, v.occ) & v.col[c];
+        int                k = 0;
+        while (b)
+            out[k++] = Square(pop_lsb(b));
+        return k;
+    }
+#endif
     int         n = 0;
     const Piece p = make_piece(c, PAWN), kn = make_piece(c, KNIGHT), k = make_piece(c, KING);
 
@@ -2024,7 +2047,145 @@ void Position::undo_null_move() {
 }
 
 
-#ifdef MB_SIMD
+#ifdef MB_HYBRID
+// Hybrid version (branch `hybrid`, docs/hybrid.md): Stockfish's SEE line for
+// line, on sets of squares made from the board register (Hybrid::View) and
+// Stockfish's slider tables. The pin rule needs Stockfish's blockers and
+// pinners of one king: made here with bitboards, only when the exchange gets
+// to a side with attackers, at most once per colour per call.
+namespace {
+struct HybridPins {
+    Hybrid::BB blockers = 0, pinners = 0;  // blockers of king c, pinners of ~c
+    bool       done     = false;
+};
+void hybrid_pins(const Hybrid::View& v, Square ksq, Color c, HybridPins& p) {
+    using namespace Hybrid;
+    BB snipers = ((PseudoAtt[ROOK][ksq] & v.orth()) | (PseudoAtt[BISHOP][ksq] & v.diag())) & v.col[~c];
+    const BB occupancy = v.occ ^ snipers;
+    while (snipers)
+    {
+        const Square sn = Square(pop_lsb(snipers));
+        const BB     b  = BetweenBB[ksq][sn] & occupancy;
+        if (b && !(b & (b - 1)))
+        {
+            p.blockers |= b;
+            if (b & v.col[c])
+                p.pinners |= sq_bb(sn);
+        }
+    }
+    p.done = true;
+}
+}  // namespace
+
+bool Position::see_ge(Move m, int threshold) const {
+
+    using namespace Hybrid;
+    assert(m.is_ok());
+
+    // Only deal with normal moves, assume others pass a simple SEE
+    if (m.type_of() != NORMAL)
+        return VALUE_ZERO >= threshold;
+
+    Square from = m.from_sq(), to = m.to_sq();
+
+    assert(piece_on(from) != NO_PIECE);
+
+    int swap = PieceValue[piece_on(to)] - threshold;
+    if (swap < 0)
+        return false;
+
+    swap = PieceValue[piece_on(from)] - swap;
+    if (swap <= 0)
+        return true;
+
+    assert(color_of(piece_on(from)) == sideToMove);
+    const View v(board.data());
+    BB         occupied  = v.occ ^ sq_bb(from) ^ sq_bb(to);  // xoring to is important for pinned piece logic
+    Color      stm       = sideToMove;
+    BB         attackers = v.attackers_to(to, occupied);
+    BB         stmAttackers, bb;
+    int        res = 1;
+    HybridPins pins[COLOR_NB];
+
+    while (true)
+    {
+        stm = ~stm;
+        attackers &= occupied;
+
+        // If stm has no more attackers then give up: stm loses
+        if (!(stmAttackers = attackers & v.col[stm]))
+            break;
+
+        // Don't allow pinned pieces to attack as long as there are
+        // pinners on their original square.
+        if (!pins[stm].done)
+            hybrid_pins(v, square<KING>(stm), stm, pins[stm]);
+        if (pins[stm].pinners & occupied)
+        {
+            stmAttackers &= ~pins[stm].blockers;
+
+            if (!stmAttackers)
+                break;
+        }
+
+        res ^= 1;
+
+        // Locate and remove the next least valuable attacker, and add to
+        // the set 'attackers' any X-ray attackers behind it.
+        if ((bb = stmAttackers & v.type[PAWN]))
+        {
+            if ((swap = PawnValue - swap) < res)
+                break;
+            occupied ^= bb & -bb;
+
+            attackers |= bishop_att(to, occupied) & v.diag();
+        }
+
+        else if ((bb = stmAttackers & v.type[KNIGHT]))
+        {
+            if ((swap = KnightValue - swap) < res)
+                break;
+            occupied ^= bb & -bb;
+        }
+
+        else if ((bb = stmAttackers & v.type[BISHOP]))
+        {
+            if ((swap = BishopValue - swap) < res)
+                break;
+            occupied ^= bb & -bb;
+
+            attackers |= bishop_att(to, occupied) & v.diag();
+        }
+
+        else if ((bb = stmAttackers & v.type[ROOK]))
+        {
+            if ((swap = RookValue - swap) < res)
+                break;
+            occupied ^= bb & -bb;
+
+            attackers |= rook_att(to, occupied) & v.orth();
+        }
+
+        else if ((bb = stmAttackers & v.type[QUEEN]))
+        {
+            swap = QueenValue - swap;
+            //  implies that the previous recapture was done by a higher rated piece than a Queen (King is excluded)
+            assert(swap >= res);
+            occupied ^= bb & -bb;
+
+            attackers |= (bishop_att(to, occupied) & v.diag()) | (rook_att(to, occupied) & v.orth());
+        }
+
+        else  // KING
+              // If we "capture" with the king but the opponent still has attackers,
+              // reverse the result.
+            return (attackers & ~v.col[stm]) ? res ^ 1 : res;
+    }
+
+    return bool(res);
+}
+
+#elif defined(MB_SIMD)
 // SIMD mailbox version. One byte gather of the board along the 8 rays from
 // 'to' (as in fronts()) gives every lane's piece; everything after that is
 // 64-bit lane-mask arithmetic, one bit per ray lane (a mask in ray order, not

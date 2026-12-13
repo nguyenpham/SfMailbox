@@ -54,6 +54,7 @@
 #include <string>
 
 #include "mailbox.h"
+#include "hybrid.h"
 #include "types.h"
 
 namespace Stockfish {
