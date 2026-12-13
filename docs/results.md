@@ -238,8 +238,13 @@ noted. The same command as above with `-each tc=10+0.1 timemargin=100 ...` and `
 | e7010c0 SIMD (after the perft work) | 1.00 / 0.74 | 455 / 613 / 932 | `[2, 288, 576, 134, 0]` | −27.5 ± 6.9 | −61.0 ± 15.2 |
 | e7010c0 scalar (`-DMB_NO_SIMD`) | 0.52 / 0.53 | 317 / 709 / 974 | `[3, 460, 464, 72, 1]` | −69.0 ± 7.0 | −153.4 ± 15.2 |
 | **0106a23 SIMD** (code 7ca6ec3, after the search work) | 1.00 / 0.85 | 527 / 563 / 910 | `[0, 230, 577, 192, 1]` | **−6.3 ± 7.0** | −13.6 ± 15.2 |
+| branch sqorder 57f3b93 (SF19's generator, mailbox means; [sqorder.md](sqorder.md)) | – / 0.92 (SF19's tree) | 502 / 561 / 937 | `[1, 242, 572, 185, 0]` | −10.3 ± 7.1 | −22.2 ± 15.2 |
+| branch hybrid 8795fe9 (bitboard tables, not mailbox; [hybrid.md](hybrid.md)) | – / 0.94 (SF19's tree) | 491 / 547 / 962 | `[0, 231, 596, 171, 2]` | −9.7 ± 6.9 | −21.6 ± 15.2 |
+| branch attack-tables 9950b33 ([attack-tables.md](attack-tables.md)) | – / 0.86 (other tree) | 499 / 594 / 907 | `[2, 256, 577, 165, 0]` | −16.5 ± 7.0 | |
 
 Reading:
+- The three branch rows (2026-12-13/14) are not merged: none scored better than main, although sqorder and
+  hybrid have faster nodes on their own tree. All are within about one error bar of main.
 - **Speed is all the Elo.** With bench speeds 0.74 and 0.53, the losses are about 63-96 Elo per doubling of
   speed for the SIMD builds and 75 for the scalar one, the usual figure for a short time control. The scalar
   loss is close to the −90 predicted from its speed before it was played.
