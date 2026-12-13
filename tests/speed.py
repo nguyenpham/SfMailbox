@@ -15,7 +15,8 @@ open engine processes, alternating A, B, A, B ... 'rounds' times; CPU cycles
 per node, best and median. Each engine searches its own tree (the move order
 differs), so cycles per node, not the total, is compared.
 
-All processes run at Below Normal priority. Prints a table and the ratios.
+All processes run at Below Normal priority. Set BENCH_AFFINITY (a hex CPU
+mask) to pin the engines, also for bench_rr.py and perft_rr.py. Prints a table and the ratios.
 """
 import ctypes, os, statistics, subprocess, sys, time
 from ctypes import wintypes
@@ -38,6 +39,13 @@ class Engine:
         self.p = subprocess.Popen([exe], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT, text=True, bufsize=1,
                                   creationflags=LOW)
+        # BENCH_AFFINITY (hex CPU mask, e.g. 0x30): pin the engine. On a CPU
+        # with two different CCDs (Ryzen 9950X3D: one with 3D V-cache) an
+        # unpinned run lands on either and its speed differs by up to ~30 %.
+        aff = os.environ.get("BENCH_AFFINITY")
+        if aff:
+            ctypes.windll.kernel32.SetProcessAffinityMask(wintypes.HANDLE(self.p._handle),
+                                                          ctypes.c_size_t(int(aff, 16)))
         self.send("uci")
         self.wait("uciok")
 

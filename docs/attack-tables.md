@@ -3,7 +3,7 @@
 An experiment on top of the SIMD mailbox: keep a table of which pieces attack every square,
 update it on the fly and lazily, and answer the search's attack questions from it instead of
 walking or gathering rays. This file is the design, how it is tested, and what it gave.
-Results: section 6.
+Results: section 7.
 
 Contents:
 
@@ -12,9 +12,11 @@ Contents:
 3. Updating it lazily
 4. The SIMD code (AVX-512 VBMI2)
 5. Who uses it
-6. Results
-7. Testing
-8. Build switches
+6. Blocker flags (found on the way)
+7. Results
+8. Testing
+9. Build switches
+10. Steps
 
 ---
 
@@ -158,11 +160,92 @@ be clear: an add is an OR here). The 4 registers are stored once.
 `pos_is_ok` keeps using the ray scans (`attacked_on_board`, `attackers_of`), so the debug
 checks compare the table against an independent method.
 
-## 6. Results
+Uses that were tried and are **not** on (exact, but not faster; switches in section 9, numbers in
+section 7.3):
 
-(filled in at the end of the experiment)
+* SEE computing the table when the position has none (`MB_ATT_SEE_FORCE`), so the shortcut
+  applies at every SEE: the extra tables (mostly quiescence nodes) cost more than the SEE saves.
+* Quiet moves of knights, bishops, rooks, queens and king from the table (`MB_ATT_QUIETS`): a
+  piece's targets are the empty squares with its slot bit (two 16-bit lane tests), packed with
+  one compress. The quiet stage computes the table anyway (threats by lesser pieces), but the
+  ray-gather generator is already as cheap.
+* Captures from the table (`MB_ATT_CAPTURES`, the same with the enemy squares as targets).
 
-## 7. Testing
+## 6. Blocker flags (found on the way)
+
+Profiling the table builds showed that about 40 % of the samples in `legal` and `gives_check`,
+and a good part of SEE's pin test, were in `is_blocker(c, s)`: the king square from the piece
+list, then `DirTo[ksq][s]`, then `blocker[c][d]`, three dependent loads. Two changes, which do
+not depend on the attack table:
+
+* `StateInfo::blockerAt[64]`: bit c set on the squares of `blocker[c][]`, valid with
+  `blockersValid`. `is_blocker` is one byte load. The flags are made whenever a colour's
+  blockers are made: copied from the previous state with one `vpternlogd` when no changed
+  square is on a king line, else rebuilt.
+* `update_slider_blockers` (SIMD): the blocker squares were packed with `vpcompressb`, which is
+  slow on Zen 4/5, and written one by one. Now the selected lanes give the squares by
+  `vpsadbw` (one square per ray, as in `threat_fronts`) and one `vpmovqb` narrows them to the
+  8 bytes of `blocker[c]`, with `SQ_NONE` blended in for rays without a blocker. The flags come
+  from the same lanes, mapped to squares by one `RayLaneOf` permute.
+
+`pos_is_ok` checks the flags against the blocker list.
+
+## 7. Results
+
+All on the Ryzen 9 9950X3D, AVX-512 build (`ARCH=x86-64-avx512icl`), while other jobs ran on
+the PC. "main" is the SfMailbox `main` branch (`969145d`), "SF19" the bitboard baseline.
+Bench: `bench 16 1 13`, CPU cycles per node; speeds are medians of the per-round ratios
+(`tests/bench_rr.py`, section 8). Pinned = `BENCH_AFFINITY=0x30` (one core of the V-cache CCD).
+
+### 7.1 Search (bench)
+
+| build | vs main (pinned, 20 rounds) | vs SF19 (unpinned, 30 rounds) | vs SF19 (pinned, 20 rounds) |
+|---|---|---|---|
+| main | 1.000 | 0.829 | 0.824 |
+| this branch, table off (`-DMB_NO_ATT`: blocker flags only, slots still kept) | 1.026 | | |
+| **this branch (step 5)** | **1.075** | **0.879** | **0.859** |
+
+So the attack table gives about +5 % in the search on its own, and the blocker work about
++2.5 %; together the SIMD mailbox goes from 0.82-0.83 to 0.86-0.88 of Stockfish 19's bench
+speed. Unpinned 8-10-round runs during the work gave 1.03-1.08 of main.
+
+Scalar mailbox (`-DMB_NO_SIMD`), 8 rounds: step 5 1.028 of main's scalar build (after the
+scalar slot lookups of step 5; before them the table made the scalar build 8 % slower).
+
+### 7.2 Perft
+
+Pinned, 6 rounds, Kiwipete perft 5 + start position perft 6 (`tests/perft_rr.py`):
+
+| build | cycles/node (median) | vs SF19 |
+|---|---|---|
+| SF19 | 191.1 | 1.000 |
+| main | 188.8 | 1.012 |
+| this branch | 194.1 | 0.984 |
+
+Perft almost never needs a table, so it only pays for keeping the slots (about 3 %). A table at
+every perft node (`-DMB_ATT_FORCE`) costs about 130 cycles per node in this test, an upper
+bound: there the parent's table was always just written, and the scalar loads of its entries
+cannot be forwarded from the 64-byte stores.
+
+### 7.3 Experiments (bench, 12 rounds, vs step 4)
+
+| variant | median vs step 4 |
+|---|---|
+| `MB_ATT_SEE_FORCE` | 0.995 |
+| `MB_ATT_QUIETS` | 0.989 |
+| both | 0.938 |
+| `MB_ATT_DEPTH` 2 / 8 instead of 4 (pinned, 16 rounds) | 1.002 / 1.008 (noise) |
+
+### 7.4 Where the table's time goes
+
+`bench 16 1 13`: tables are made at 27 % of the nodes (510 k of 1.9 M), from the parent at
+350 k, from 2-4 moves back at 142 k, in full at 18 k; 2.2 pieces are redone per incremental
+table. Making them is about 1.8 % of the bench time (`compute_attacks` + `attacks_from`). A
+cheaper update from the parent (one gather per changed square, shared by the sliders through
+it) was considered and not done: with about one slider redone per table, sharing the gather
+saves little.
+
+## 8. Testing
 
 * `python tests/verify.py` must pass, as for every change: the canonical bench equal to
   Stockfish 19's tree (2331920), the perft suite, the debug build's asserts, and the scalar
@@ -176,7 +259,7 @@ checks compare the table against an independent method.
 * Speed: `tests/bench_rr.py` (search) and the new `tests/perft_rr.py` (perft: Kiwipete perft
   5 + start position perft 6, CPU cycles per node, a fresh process per run).
 
-## 8. Build switches
+## 9. Build switches
 
 | switch | effect |
 |---|---|
@@ -184,3 +267,18 @@ checks compare the table against an independent method.
 | `-DMB_ATT_DEPTH=n` | how many moves back an incremental update may start (default 4) |
 | `-DMB_ATT_STATS` | prints at exit how often tables were computed, in full or from how far back |
 | `-DMB_ATT_FORCE` | perft computes a table at every node (to time the update) |
+| `-DMB_ATT_SEE_FORCE` | experiment: SEE computes the table when it is missing |
+| `-DMB_ATT_QUIETS` | experiment: quiet piece moves from the table (SIMD build) |
+| `-DMB_ATT_CAPTURES` | experiment: piece captures from the table (SIMD build) |
+
+## 10. Steps
+
+Branch `attack-tables`, each step exact (`verify.py` passed):
+
+| commit | step | bench vs main |
+|---|---|---|
+| `ca5a9f2` | 1: the lazy table with slots; checkers, king-move and castling legality, lesser threats | 0.99 |
+| `d3af362` | 2: lean slots (only `slotOf` moves); SEE shortcut; evasions from the table | 1.02-1.05 |
+| `5e45ab8` | 3: blocker flags | 1.06-1.07 |
+| `3849059` | 4: blockers without `vpcompressb`; experiments behind switches | 1.07-1.08 |
+| `9950b33` | 5: scalar slot lookups through the piece lists | (scalar 0.92 -> 1.03) |

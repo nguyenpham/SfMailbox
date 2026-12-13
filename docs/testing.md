@@ -109,6 +109,32 @@ per engine lives through all rounds, and with 26 other engine processes running 
 keep a good or bad placement (CCD, shared caches, memory) for its whole life: two `speed.py` runs
 of the same pair gave 0.96 and 1.27, while `bench_rr.py` runs agree within about 1 %. Engine paths need a directory part (`./sfmb.exe`).
 
+It also prints the **median of the per-round ratios** to the first engine (last column): the
+engines of one round run back to back and see about the same load, so this is steadier than the
+ratio of the medians.
+
+**Pinning: `BENCH_AFFINITY`.** On the Ryzen 9 9950X3D the two CCDs differ (one has the 3D
+V-cache): an unpinned run lands on either, and the bench speed of one engine then varies by up
+to ~30 % between runs (seen 2026-12-13, medians 2,500 to 4,500 cycles per node while the PC
+was busy). Set `BENCH_AFFINITY` to a hex CPU mask to pin every engine process (`speed.py`,
+`bench_rr.py`, `perft_rr.py`), e.g. one core of the less busy CCD:
+
+```
+BENCH_AFFINITY=0x30 python ../tests/bench_rr.py 20 ./sfmb-main.exe ./sfmb.exe     # CPUs 4-5
+```
+
+Compare only runs pinned the same way: the V-cache CCD runs everything faster.
+
+### 4.2 Perft on a busy PC: `tests/perft_rr.py`
+
+```
+python tests/perft_rr.py 6 ./sfbb.exe ./sfmb.exe      # from out/
+```
+
+The perft counterpart of `bench_rr.py`: per run a fresh process does Kiwipete perft 5 and the
+start position perft 6 (312,751,014 nodes, no bulk counting) and the CPU cycles per node are
+compared.
+
 ## 5. A bug worth knowing: the 64-entry board copy (fixed in 0aeddf1)
 
 After the `OFFBOARD` sentinel went in, the canonical bench gave 2988425 instead of 2331920,
