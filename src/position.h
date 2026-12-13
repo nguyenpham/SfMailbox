@@ -108,6 +108,20 @@ struct StateInfo {
     // attack the enemy king. Reset by every do_move / do_null_move.
     u8 checkSqValid;
     u8 checkSq[SQUARE_NB];
+
+    // Attack table ("who attacks whom", docs/attack-tables.md), computed
+    // lazily: on first use (Position::attacks), from the nearest earlier state
+    // that has one (at most MaxAttDepth moves back) and the squares the moves
+    // in between changed, else in full. att[c][s] bit i: the piece in slot i
+    // of colour c (Position::slot_square) attacks s. Valid only when attValid
+    // and attOwner is the Position's id (a StateInfo copied from another
+    // Position, as a thread's rootState, has another slot numbering).
+    // attAlive[c]: the slots of colour c in use when the table was made.
+    u8          attValid;
+    u8          capturedSlot;  // the slot of capturedPiece (for undo_move)
+    u16         attAlive[COLOR_NB];
+    u64         attOwner;
+    alignas(64) u16 att[COLOR_NB][SQUARE_NB];
 };
 
 
@@ -176,6 +190,23 @@ class Position {
     void lesser_threats(Color c, u8* out) const;
     bool has_pawn_push(Color c) const;
 
+    // Attack table (see StateInfo::att). Slots: every piece of colour c has a
+    // slot 0..15 that it keeps while it moves (a promoted pawn keeps its
+    // slot). Only slotOf[s] (the slot of the piece on s) moves with a piece;
+    // the piece in a slot (slotPc) changes only when it is put on the board.
+    // The squares of a set of slots and the slots of a piece type are found
+    // from these by vector compares when needed (slot_squares, slots), so
+    // making a move costs one byte copy more than without the table.
+    const u16* attacks(Color c) const;
+    u16        attackers_mask(Color c, Square s) const { return attacks(c)[s]; }
+    int        slot_of(Square s) const { return slotOf[s]; }
+    u16        slots(Color c, PieceType pt) const;
+    u16        slider_slots(Color c) const;
+    u16        slots(Color c) const { return slotUsed[c]; }
+    // The squares of the pieces of colour c in the slots 'sl', in square order
+    int        slot_squares(Color c, u16 sl, Square* out) const;
+    static constexpr int MaxAttDepth = 4;
+
     // Properties of moves
     bool  legal(Move m) const;
     bool  pseudo_legal(const Move m) const;
@@ -230,7 +261,8 @@ class Position {
 
     StateInfo* state() const;
 
-    void put_piece(Piece pc, Square s, DirtyThreats* const dts = nullptr);
+    // slot: the slot the piece gets (-1: the lowest free one, for set())
+    void put_piece(Piece pc, Square s, DirtyThreats* const dts = nullptr, int slot = -1);
     void remove_piece(Square s, DirtyThreats* const dts = nullptr);
     void swap_piece(Square s, Piece pc, DirtyThreats* const dts = nullptr);
 
@@ -248,6 +280,9 @@ class Position {
     void compute_checkers() const;
     void compute_checkers_if_unknown() const;
     void compute_check_squares() const;
+    void compute_attacks() const;
+    void attacks_from(const StateInfo* anc, const u16* dirty) const;
+    void reference_attacks(u16 (*out)[SQUARE_NB]) const;
     bool gives_direct_check_scalar(PieceType pt, Square to) const;
     // Board copies must be whole PieceArrays: the ray walks rely on the
     // OFFBOARD sentinel in entry 64 (a 64-entry copy once made them read past
@@ -276,8 +311,8 @@ class Position {
                             Square              rayTo) const;
     void move_piece(Square from, Square to, DirtyThreats* const dts = nullptr);
     void capture_piece(Square from, Square to, Piece toPc, DirtyThreats* const dts);
-    void swap_piece_bv(Square s, Piece pc, DirtyThreats* const dts, const Mailbox::BoardVec& bv);
-    void list_add(Piece pc, Square s);
+    void swap_piece_bv(Square s, Piece pc, DirtyThreats* const dts, const Mailbox::BoardVec& bv, int slot = -1);
+    void list_add(Piece pc, Square s, int slot);
     void list_remove(Piece pc, Square s);
     void list_move(Piece pc, Square from, Square to);
     template<bool Do>
@@ -296,6 +331,11 @@ class Position {
     Square                       pieceList[PIECE_NB][16];
     u8                           pieceIndex[SQUARE_NB];
     int                          pieceCount[PIECE_NB];
+    // Attack-table slots (see attacks())
+    alignas(64) u8               slotOf[SQUARE_NB];  // stale on empty squares
+    alignas(16) u8               slotPc[COLOR_NB][16];  // the piece in each used slot
+    u16                          slotUsed[COLOR_NB];
+    u64                          posId;  // new for every set(): owner of the attack tables
     int                          castlingRightsMask[SQUARE_NB];
     Square                       castlingRookSquare[CASTLING_RIGHT_NB];
     Square                       castlingPath[CASTLING_RIGHT_NB][8];
@@ -308,6 +348,14 @@ class Position {
 };
 
 std::ostream& operator<<(std::ostream& os, const Position& pos);
+
+#ifdef MB_ATT_STATS
+struct AttStats {
+    u64 full = 0, dirty = 0, depth[Position::MaxAttDepth + 1] = {};
+    ~AttStats();
+};
+extern AttStats attStats;
+#endif
 
 inline Color Position::side_to_move() const { return sideToMove; }
 
@@ -451,27 +499,71 @@ inline bool Position::capture_stage(Move m) const {
 inline Piece Position::captured_piece() const { return st->capturedPiece; }
 
 // Piece list maintenance. pieceIndex[s] is the slot of the piece on s in its list.
-inline void Position::list_add(Piece pc, Square s) {
+// The attack-table slots are kept here too (slotOf, slotPc, slotUsed).
+inline void Position::list_add(Piece pc, Square s, int slot) {
+    const Color c = color_of(pc);
+    if (slot < 0)
+        slot = __builtin_ctz(~unsigned(slotUsed[c]));
+    assert(slot < 16 && !(slotUsed[c] & (1 << slot)));
     pieceIndex[s]                     = u8(pieceCount[pc]);
     pieceList[pc][pieceCount[pc]++]   = s;
-    pieceCount[make_piece(color_of(pc), ALL_PIECES)]++;
+    pieceCount[make_piece(c, ALL_PIECES)]++;
+    slotOf[s]       = u8(slot);
+    slotPc[c][slot] = u8(pc);
+    slotUsed[c] |= u16(1 << slot);
 }
 
 inline void Position::list_remove(Piece pc, Square s) {
+    const Color c                = color_of(pc);
     Square last                  = pieceList[pc][--pieceCount[pc]];
     pieceIndex[last]             = pieceIndex[s];
     pieceList[pc][pieceIndex[s]] = last;
-    pieceCount[make_piece(color_of(pc), ALL_PIECES)]--;
+    pieceCount[make_piece(c, ALL_PIECES)]--;
+    slotUsed[c] &= ~u16(1 << slotOf[s]);
 }
 
 inline void Position::list_move(Piece pc, Square from, Square to) {
     pieceIndex[to]                = pieceIndex[from];
     pieceList[pc][pieceIndex[to]] = to;
+    slotOf[to]                    = slotOf[from];
 }
 
-inline void Position::put_piece(Piece pc, Square s, DirtyThreats* const dts) {
+inline u16 Position::slots(Color c, PieceType pt) const {
+#ifdef MB_SIMD
+    return u16(_mm_cmpeq_epi8_mask(_mm_load_si128((const __m128i*) slotPc[c]),
+                                   _mm_set1_epi8(char(make_piece(c, pt)))))
+         & slotUsed[c];
+#else
+    u16 m = 0;
+    for (int i = 0; i < 16; ++i)
+        m |= u16(slotPc[c][i] == make_piece(c, pt)) << i;
+    return m & slotUsed[c];
+#endif
+}
+
+// Bishops, rooks and queens (piece types 3, 4, 5)
+inline u16 Position::slider_slots(Color c) const {
+#ifdef MB_SIMD
+    const __m128i t = _mm_and_si128(_mm_load_si128((const __m128i*) slotPc[c]), _mm_set1_epi8(7));
+    return u16(_mm_cmpgt_epi8_mask(t, _mm_set1_epi8(2)) & _mm_cmplt_epi8_mask(t, _mm_set1_epi8(6)))
+         & slotUsed[c];
+#else
+    u16 m = 0;
+    for (int i = 0; i < 16; ++i)
+        m |= u16(unsigned((slotPc[c][i] & 7) - BISHOP) <= unsigned(QUEEN - BISHOP)) << i;
+    return m & slotUsed[c];
+#endif
+}
+
+inline const u16* Position::attacks(Color c) const {
+    if (!st->attValid)
+        compute_attacks();
+    return st->att[c];
+}
+
+inline void Position::put_piece(Piece pc, Square s, DirtyThreats* const dts, int slot) {
     board[s] = pc;
-    list_add(pc, s);
+    list_add(pc, s, slot);
 
     if (dts)
         update_piece_threats(Mailbox::board_vec(board.data()), pc, true, s, dts);

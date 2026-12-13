@@ -478,12 +478,16 @@ inline void check_squares_simd(const __m512i& bv, Color c, Square ksq, u8* out) 
 // c on s attacks, else 7; StepLesser[2][s]: KNIGHT on the squares a knight on
 // s attacks, else 7 (for Position::lesser_threats: a min with it adds the
 // piece's attacks)
+// StepLesser[3][s]: KING on the squares a king on s attacks, else 7;
+// StepLesser[4][s]: all 7 (both used by piece_attack_mask for the attack table).
 alignas(64) inline constexpr auto StepLesser = []() {
-    std::array<std::array<std::array<u8, SQUARE_NB>, SQUARE_NB>, 3> t{};
+    std::array<std::array<std::array<u8, SQUARE_NB>, SQUARE_NB>, 5> t{};
     for (int s = 0; s < 64; ++s)
     {
         for (int i = 0; i < 64; ++i)
-            t[0][s][i] = t[1][s][i] = t[2][s][i] = 7;
+            t[0][s][i] = t[1][s][i] = t[2][s][i] = t[3][s][i] = t[4][s][i] = 7;
+        for (int n = 0; KingTo[s][n] >= 0; ++n)
+            t[3][s][KingTo[s][n]] = KING;
         for (int c = 0; c < 2; ++c)
             for (int n = 0; PawnAttTo[c][s][n] >= 0; ++n)
                 t[c][s][PawnAttTo[c][s][n]] = PAWN;
@@ -492,6 +496,37 @@ alignas(64) inline constexpr auto StepLesser = []() {
     }
     return t;
 }();
+
+// The squares a piece pc on s attacks on the board bv (the attack table,
+// Position::attacks), as a 64-bit mask over the square lanes of a vector: a
+// SIMD predicate that lives only in registers while the table is updated (the
+// table itself is a per-square array). Steppers: one compare of their
+// StepLesser vector. Sliders: the ray gather of fronts(), every lane up to
+// and including each front of the piece's own directions, mapped back to
+// squares by the RayLaneOf permute.
+// Branch-free: every piece does both parts, the stepper part reads an
+// all-7 vector for sliders (StepLesser[4]) and the slider part keeps no
+// direction for steppers (AttDirs 0), so the piece type costs no branch
+// mispredictions.
+// Per piece code: the StepLesser kind (white pawn 0, black pawn 1, knight 2,
+// king 3, slider 4) and the slider's ray lanes (rook rays 0-3, bishop 4-7)
+inline constexpr u8 AttStepKind[PIECE_NB] = {4, 0, 2, 4, 4, 4, 3, 4, 4, 1, 2, 4, 4, 4, 3, 4};
+inline constexpr u64 AttDirs[PIECE_NB] = {
+  0, 0, 0, 0xFFFFFFFF00000000ULL, 0x00000000FFFFFFFFULL, ~0ULL, 0, 0,
+  0, 0, 0, 0xFFFFFFFF00000000ULL, 0x00000000FFFFFFFFULL, ~0ULL, 0, 0};
+
+inline u64 piece_attack_mask(const __m512i& bv, Piece pc, Square s) {
+    const u64       step  = _mm512_cmpneq_epi8_mask(_mm512_load_si512(StepLesser[AttStepKind[pc]][s].data()),
+                                                    _mm512_set1_epi8(7));
+    const __m512i   idx   = _mm512_loadu_si512(Rays[s].data());
+    const __m512i   g     = _mm512_permutex2var_epi8(bv, idx, _mm512_set1_epi8(char(OFFBOARD)));
+    const __mmask64 k     = _mm512_test_epi8_mask(g, g);
+    const __mmask64 first = k & ~(k - 0x0101010101010101ULL);
+    const __mmask64 upto  = (first | (first - 0x0101010101010101ULL)) & AttDirs[pc];
+    const __m512i   sqv   = _mm512_permutex2var_epi8(_mm512_movm_epi8(upto), _mm512_load_si512(RayLaneOf[s].data()),
+                                                     _mm512_setzero_si512());
+    return step | _mm512_test_epi8_mask(sqv, sqv);
+}
 #endif
 
 // True when a, b and c lie on one rank, file or diagonal (a != b, a != c)

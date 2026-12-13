@@ -26,6 +26,8 @@
 #include "position.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <array>
 #include <cassert>
 #include <cctype>
@@ -233,6 +235,11 @@ Position::set(const string& fenStr, bool isChess960, StateInfo* si) {
     std::memset(si, 0, sizeof(StateInfo));
     st = si;
     board[RAY_END] = OFFBOARD;
+    {
+        // A new owner id for the attack tables (see StateInfo::att)
+        static std::atomic<u64> nextPosId{1};
+        posId = nextPosId.fetch_add(1, std::memory_order_relaxed);
+    }
 
     ss >> std::noskipws;
 
@@ -288,6 +295,10 @@ Position::set(const string& fenStr, bool isChess960, StateInfo* si) {
                 return PositionSetError("Invalid FEN. More than 32 pieces on the board.");
 
             const Square sq = make_square(File(file), Rank(rank));
+            // At most 16 pieces per colour: the attack-table slots (Stockfish
+            // asserts the same in pos_is_ok)
+            if (pieceCount[make_piece(color_of(Piece(idx)), ALL_PIECES)] >= 16)
+                return PositionSetError("Invalid FEN. More than 16 pieces of one colour.");
             put_piece(Piece(idx), sq);
             ++file;
         }
@@ -521,6 +532,23 @@ void Position::set_check_info() const {
 // Computes the attackers of the side to move's king (SF: st->checkersBB)
 void Position::compute_checkers() const {
 
+#ifndef MB_NO_ATT
+    // From the attack table: the slots of ~sideToMove attacking our king
+    {
+        const Color them = ~sideToMove;
+        const u16   a    = attackers_mask(them, square<KING>(sideToMove));
+        st->checkersCnt  = u8(std::min(popcount(a), 2));
+        if (a)
+        {
+            Square sq[16];
+            slot_squares(them, a, sq);
+            st->checkerSq[0] = sq[0];
+            if (st->checkersCnt > 1)
+                st->checkerSq[1] = sq[1];
+        }
+        return;
+    }
+#endif
     Square tmp[16];
     int    n       = attackers_of(~sideToMove, square<KING>(sideToMove), tmp);
     st->checkersCnt = u8(std::min(n, 2));
@@ -540,6 +568,8 @@ void Position::set_state() const {
     st->pawnKey                                   = Zobrist::noPawns;
     st->nonPawnMaterial[WHITE] = st->nonPawnMaterial[BLACK] = VALUE_ZERO;
 
+    st->attValid = 0;
+    st->attOwner = posId;
     compute_checkers();
     set_check_info();
 
@@ -864,12 +894,40 @@ bool Position::attacked_on_board(const PieceArray& bd, Color c, Square s) const 
 
 // Whether square s is attacked by colour c (SF: attackers_to_exist(s, pieces(), c))
 bool Position::attacked_by(Color c, Square s) const {
+#ifndef MB_NO_ATT
+    return attackers_mask(c, s) != 0;
+#endif
     return attacked_on_board(board, c, s);
 }
 
 // Same, with the square 'vacated' treated as empty
 // (SF: attackers_to_exist(s, pieces() ^ vacated, c), used for king moves)
 bool Position::attacked_by(Color c, Square s, Square vacated) const {
+
+#ifndef MB_NO_ATT
+    // Attack table: s is attacked with 'vacated' empty when it is attacked
+    // now, or when a slider of colour c attacking 'vacated' would go on
+    // through it to s. Only for s next to 'vacated' (king moves).
+    {
+        assert(StepFlags[vacated][s] & STEP_KING);
+        const u16* t = attacks(c);
+        if (t[s])
+            return true;
+        const u16 a = t[vacated];
+        if (!a)
+            return false;
+        const u16 sl = a & slider_slots(c);
+        if (!sl)
+            return false;
+        Square    sq[16];
+        const int n = slot_squares(c, sl, sq);
+        const int d = DirTo[vacated][s];
+        for (int i = 0; i < n; ++i)
+            if (DirTo[sq[i]][vacated] == d)
+                return true;
+        return false;
+    }
+#endif
 
 #ifdef MB_SIMD
     const BoardVec bv = board_vec(board.data());
@@ -925,6 +983,25 @@ int Position::attackers_of(Color c, Square s, Square* out) const {
 // SF: the threatByLesser[] bitboards built from attacks_by<PAWN..ROOK>(c)
 void Position::lesser_threats(Color c, u8* out) const {
 
+#if defined(MB_SIMD) && !defined(MB_NO_ATT)
+    // Attack table: per type (rook, bishop, knight, pawn: the lower ones
+    // overwrite) the squares whose entry has a slot of that type, one 16-bit
+    // lane test per half of the table
+    {
+        const u16*    t   = attacks(c);
+        const __m512i lo  = _mm512_load_si512(t), hi = _mm512_load_si512(t + 32);
+        __m512i       acc = _mm512_set1_epi8(7);
+        for (PieceType pt : {ROOK, BISHOP, KNIGHT, PAWN})
+        {
+            const __m512i ts = _mm512_set1_epi16(short(slots(c, pt)));
+            const u64     m  = u64(_mm512_test_epi16_mask(lo, ts)) | u64(_mm512_test_epi16_mask(hi, ts)) << 32;
+            acc              = _mm512_mask_mov_epi8(acc, m, _mm512_set1_epi8(char(pt)));
+        }
+        _mm512_storeu_si512(out, acc);
+        return;
+    }
+#endif
+
 #ifdef MB_SIMD
     // SIMD mailbox: the 64 entries stay in a register. A rook or bishop: the
     // ray gather from its square, its lanes up to and including each front
@@ -965,6 +1042,16 @@ void Position::lesser_threats(Color c, u8* out) const {
     }
 #endif
 
+#ifndef MB_NO_ATT
+    // Attack table, scalar: the lowest type among the slots of each entry
+    {
+        const u16* t = attacks(c);
+        const u16  P = slots(c, PAWN), N = slots(c, KNIGHT), B = slots(c, BISHOP), R = slots(c, ROOK);
+        for (int s = 0; s < SQUARE_NB; ++s)
+            out[s] = t[s] & P ? PAWN : t[s] & N ? KNIGHT : t[s] & B ? BISHOP : t[s] & R ? ROOK : 7;
+        return;
+    }
+#endif
     std::memset(out, 7, SQUARE_NB);
 
     for (PieceType pt : {ROOK, BISHOP})
@@ -1038,6 +1125,206 @@ void Position::compute_check_squares() const {
     check_squares_simd(board_vec(board.data()), sideToMove, square<KING>(~sideToMove), st->checkSq);
     st->checkSqValid = 1;
 #endif
+}
+
+// ---------------------------------------------------------------------------
+// Attack table ("who attacks whom", docs/attack-tables.md)
+//
+// st->att[c][s] (16 bits): bit i set when the piece in slot i of colour c
+// attacks square s (for pawns: the two capture squares; for sliders: every
+// square up to and including the first occupied one on each of its rays).
+// It is computed lazily, the first time a state needs it:
+//  - from the nearest earlier state of this Position that has a table (at
+//    most MaxAttDepth moves back), plus the squares changed by the moves in
+//    between (StateInfo::changedSq). Only the pieces whose attacks may have
+//    changed are redone: the pieces now standing on a changed square (moved,
+//    promoted, castled), the sliders that attacked a changed square in the
+//    old table (their rays were opened or cut there), and the slots that
+//    appeared or disappeared (captures). The others keep their bits.
+//    Why this is enough: a slider's attacks change only when a square on its
+//    current attacks changes; the first such change in the chain is on its
+//    attacks of the old table, and the slider is redone with the current
+//    board anyway. A stepper's attacks change only when it moves.
+//  - else in full: every piece.
+// ---------------------------------------------------------------------------
+
+#ifdef MB_ATT_STATS
+// Statistics of the attack-table computation (an instrumented build only)
+AttStats attStats;
+#endif
+
+#ifdef MB_SIMD
+// The squares of colour c whose slot is in sl, as a mask over the square
+// lanes of the board vector: slotOf as byte lanes, a byte permute through the
+// 16 slot bits expanded to bytes, and only the squares holding a piece of c
+inline u64 slot_square_mask(const __m512i& bv, const u8* slotOf, Color c, u16 sl) {
+    const __m512i bits = _mm512_permutexvar_epi8(_mm512_load_si512(slotOf), _mm512_movm_epi8(sl));
+    const u64     occ  = _mm512_test_epi8_mask(bv, bv);
+    const u64     blk  = _mm512_test_epi8_mask(bv, _mm512_set1_epi8(8));
+    return _mm512_test_epi8_mask(bits, bits) & occ & (c == WHITE ? ~blk : blk);
+}
+#endif
+
+int Position::slot_squares(Color c, u16 sl, Square* out) const {
+    int n = 0;
+#ifdef MB_SIMD
+    for (u64 m = slot_square_mask(board_vec(board.data()), slotOf, c, sl); m; m &= m - 1)
+        out[n++] = Square(__builtin_ctzll(m));
+#else
+    for (Square s = SQ_A1; s <= SQ_H8; ++s)
+        if (board[s] != NO_PIECE && color_of(board[s]) == c && (sl & (1 << slotOf[s])))
+            out[n++] = s;
+#endif
+    return n;
+}
+
+void Position::compute_attacks() const {
+
+    const StateInfo* a = st;
+    u16              dirty[COLOR_NB];
+    Square           ch[4 * MaxAttDepth];
+    int              n = 0;
+
+    for (int depth = 0;; ++depth)
+    {
+        if (a->attValid && a->attOwner == posId)
+            break;
+        if (depth == MaxAttDepth || !a->previous || a->attOwner != posId)
+        {
+#ifdef MB_ATT_STATS
+            attStats.full++;
+#endif
+            dirty[WHITE] = slotUsed[WHITE];
+            dirty[BLACK] = slotUsed[BLACK];
+            attacks_from(nullptr, dirty);
+            return;
+        }
+        for (int i = 0; i < a->nChanged; ++i)
+            ch[n++] = a->changedSq[i];
+        a = a->previous;
+    }
+
+    const u16 sliders[COLOR_NB] = {slider_slots(WHITE), slider_slots(BLACK)};
+
+    dirty[WHITE] = a->attAlive[WHITE] ^ slotUsed[WHITE];
+    dirty[BLACK] = a->attAlive[BLACK] ^ slotUsed[BLACK];
+    for (int i = 0; i < n; ++i)
+    {
+        const Square x = ch[i];
+        dirty[WHITE] |= a->att[WHITE][x] & sliders[WHITE];
+        dirty[BLACK] |= a->att[BLACK][x] & sliders[BLACK];
+        if (board[x] != NO_PIECE)
+            dirty[color_of(board[x])] |= u16(1 << slotOf[x]);
+    }
+#ifdef MB_ATT_STATS
+    {
+        int depth = 0;
+        for (const StateInfo* x = st; x != a; x = x->previous)
+            depth++;
+        attStats.depth[depth]++;
+        attStats.dirty += popcount(dirty[WHITE] & slotUsed[WHITE]) + popcount(dirty[BLACK] & slotUsed[BLACK]);
+    }
+#endif
+    attacks_from(a, dirty);
+}
+
+// st->att = anc->att (zero when anc is null) with the bits of the dirty
+// slots cleared and the attacks of the dirty slots in use added
+void Position::attacks_from(const StateInfo* anc, const u16* dirty) const {
+
+#ifdef MB_SIMD
+    // The table is 4 vector registers: colour c, squares 0-31 / 32-63 as 16-bit
+    // lanes. A slot's attacks come as a 64-bit lane mask (piece_attack_mask);
+    // adding them is one masked add per half (the bit is known to be clear).
+    __m512i lo[COLOR_NB], hi[COLOR_NB];
+    for (Color c : {WHITE, BLACK})
+    {
+        const __m512i keep = _mm512_set1_epi16(short(~dirty[c]));
+        lo[c] = anc ? _mm512_and_si512(_mm512_load_si512(anc->att[c]), keep) : _mm512_setzero_si512();
+        hi[c] = anc ? _mm512_and_si512(_mm512_load_si512(anc->att[c] + 32), keep) : _mm512_setzero_si512();
+    }
+    const __m512i bv = board_vec(board.data());
+    for (Color c : {WHITE, BLACK})
+        for (u64 d = slot_square_mask(bv, slotOf, c, dirty[c]); d; d &= d - 1)
+        {
+            const Square  sq  = Square(__builtin_ctzll(d));
+            const u64     m   = piece_attack_mask(bv, board[sq], sq);
+            const __m512i bit = _mm512_set1_epi16(short(1 << slotOf[sq]));
+            lo[c]             = _mm512_mask_add_epi16(lo[c], __mmask32(m), lo[c], bit);
+            hi[c]             = _mm512_mask_add_epi16(hi[c], __mmask32(m >> 32), hi[c], bit);
+        }
+    for (Color c : {WHITE, BLACK})
+    {
+        _mm512_store_si512(st->att[c], lo[c]);
+        _mm512_store_si512(st->att[c] + 32, hi[c]);
+    }
+#else
+    for (Color c : {WHITE, BLACK})
+    {
+        if (anc)
+            for (int s = 0; s < SQUARE_NB; ++s)
+                st->att[c][s] = anc->att[c][s] & ~dirty[c];
+        else
+            std::memset(st->att[c], 0, sizeof(st->att[c]));
+    }
+    for (Color c : {WHITE, BLACK})
+        for (Square sq = SQ_A1; sq <= SQ_H8; ++sq)
+        {
+            const Piece pc = board[sq];
+            if (pc == NO_PIECE || color_of(pc) != c || !(dirty[c] & (1 << slotOf[sq])))
+                continue;
+            const u16 bit = u16(1 << slotOf[sq]);
+            u16*         t   = st->att[c];
+            switch (type_of(pc))
+            {
+            case PAWN :
+                for (const i8* x = PawnAttTo[c][sq].data(); *x >= 0; ++x)
+                    t[*x] |= bit;
+                break;
+            case KNIGHT :
+                for (const i8* x = KnightTo[sq].data(); *x >= 0; ++x)
+                    t[*x] |= bit;
+                break;
+            case KING :
+                for (const i8* x = KingTo[sq].data(); *x >= 0; ++x)
+                    t[*x] |= bit;
+                break;
+            default : {
+                const PieceType pt = type_of(pc);
+                for (int dd = pt == BISHOP ? 4 : 0; dd < (pt == ROOK ? 4 : 8); ++dd)
+                {
+                    const i8* r = ray(sq, dd);
+                    for (; board[*r] == NO_PIECE; ++r)
+                        t[*r] |= bit;
+                    if (*r != RAY_END)
+                        t[*r] |= bit;
+                }
+            }
+            }
+        }
+#endif
+    st->attAlive[WHITE] = slotUsed[WHITE];
+    st->attAlive[BLACK] = slotUsed[BLACK];
+    st->attValid        = 1;
+}
+
+// The attack table computed the slow and obvious way, for pos_is_ok()
+void Position::reference_attacks(u16 (*out)[SQUARE_NB]) const {
+
+    std::memset(out, 0, sizeof(u16) * COLOR_NB * SQUARE_NB);
+    for (Square s = SQ_A1; s <= SQ_H8; ++s)
+    {
+        const Piece pc = board[s];
+        if (pc == NO_PIECE)
+            continue;
+        for (Square t = SQ_A1; t <= SQ_H8; ++t)
+        {
+            const bool hit = type_of(pc) == PAWN ? pawn_attacks(color_of(pc), s, t)
+                                                 : s != t && piece_attacks(board.data(), type_of(pc), s, t, SQ_NONE);
+            if (hit)
+                out[color_of(pc)][t] |= u16(1 << slotOf[s]);
+        }
+    }
 }
 
 // Tests whether a pseudo-legal move is legal
@@ -1216,6 +1503,8 @@ void Position::do_move(Move                      m,
     // our state pointer to point to the new (ready to be updated) state.
     std::memcpy(&newSt, st, offsetof(StateInfo, key));
     newSt.previous = st;
+    newSt.attValid = 0;  // the attack table is computed on first use
+    newSt.attOwner = posId;
     st             = &newSt;
 
     // Increment ply counters. In particular, rule50 will be reset to zero later on
@@ -1291,6 +1580,7 @@ void Position::do_move(Move                      m,
                 assert(piece_on(capsq) == make_piece(them, PAWN));
 
                 // Update board and piece lists in ep case, normal captures are updated later
+                st->capturedSlot = slotOf[capsq];
                 remove_piece(capsq, &dts);
             }
 
@@ -1453,14 +1743,16 @@ void Position::do_move(Move                      m,
 
         if (captured && m.type_of() != EN_PASSANT)
         {
+            st->capturedSlot = slotOf[to];
             capture_piece(from, to, toPc, &dts);
         }
         else if (pc == toPc)
             move_piece(from, to, &dts);
         else
         {
+            const int slot = slotOf[from];  // the promoted piece keeps the pawn's slot
             remove_piece(from, &dts);
-            put_piece(toPc, to, &dts);
+            put_piece(toPc, to, &dts, slot);
         }
     }
 
@@ -1478,14 +1770,9 @@ void Position::do_move(Move                      m,
 
     sideToMove = ~sideToMove;
 
-    // Calculate checkers (if move gives check). SF: attackers_to(ksq(them)) & pieces(us)
-    if (givesCheck > 0)
-        compute_checkers();
-    else
-        st->checkersCnt = givesCheck < 0 ? StateInfo::CheckersUnknown : 0;
-
-    // The blockers are computed when first needed (see StateInfo): note the
-    // squares whose content changed, and whether our king moved
+    // The blockers and the attack table are computed when first needed (see
+    // StateInfo): note the squares whose content changed, and whether our king
+    // moved. Done before the checkers, which use the attack table.
     {
         st->blockersValid = 0;
         st->checkSqValid  = 0;
@@ -1503,6 +1790,12 @@ void Position::do_move(Move                      m,
         }
         st->nChanged = u8(n);
     }
+
+    // Calculate checkers (if move gives check). SF: attackers_to(ksq(them)) & pieces(us)
+    if (givesCheck > 0)
+        compute_checkers();
+    else
+        st->checkersCnt = givesCheck < 0 ? StateInfo::CheckersUnknown : 0;
 
     // Calculate the repetition info. It is the ply distance from the previous
     // occurrence of the same position, negative in the 3-fold case, or zero
@@ -1582,7 +1875,7 @@ void Position::undo_move(Move m) {
                 assert(st->capturedPiece == make_piece(~us, PAWN));
             }
 
-            put_piece(st->capturedPiece, capsq);  // Restore the captured piece
+            put_piece(st->capturedPiece, capsq, nullptr, st->capturedSlot);  // Restore the captured piece, in its slot
         }
     }
 
@@ -1883,9 +2176,11 @@ void Position::swap_piece(Square s, Piece pc, DirtyThreats* const dts) {
 
 // swap_piece() with the board given as a vector too (its content on s does
 // not matter: s is on none of its own rays and steps)
-void Position::swap_piece_bv(Square s, Piece pc, DirtyThreats* const dts, const BoardVec& bv) {
+void Position::swap_piece_bv(Square s, Piece pc, DirtyThreats* const dts, const BoardVec& bv, int slot) {
 
     Piece old = board[s];
+    if (slot < 0)
+        slot = slotOf[s];  // the new piece takes the slot of the old one (promotion undo)
 
     remove_piece(s);
 
@@ -1900,7 +2195,7 @@ void Position::swap_piece_bv(Square s, Piece pc, DirtyThreats* const dts, const 
         emit_piece_threats<false>(bv, old, false, s, dts, fr, SQ_NONE, SQ_NONE);
     }
 
-    put_piece(pc, s);
+    put_piece(pc, s, nullptr, slot);
 
 #ifndef MB_EXP_NOTHREATS
     if (dts)
@@ -1919,10 +2214,11 @@ void Position::capture_piece(Square from, Square to, Piece toPc, DirtyThreats* c
     const Piece pc = board[from];
 
     update_piece_threats(bv, pc, false, from, dts);
+    const int slot = slotOf[from];  // the capturing piece keeps its slot
     board[from] = NO_PIECE;
     list_remove(pc, from);
 
-    swap_piece_bv(to, toPc, dts, board_vec_set(bv, from, NO_PIECE));
+    swap_piece_bv(to, toPc, dts, board_vec_set(bv, from, NO_PIECE), slot);
 }
 
 
@@ -1967,11 +2263,13 @@ void Position::do_castling(Color               us,
         dp->add_sq                 = rto;
     }
 
-    // Remove both pieces first since squares could overlap in Chess960
+    // Remove both pieces first since squares could overlap in Chess960. King
+    // and rook keep their attack-table slots.
+    const int kslot = slotOf[Do ? from : to], rslot = slotOf[Do ? rfrom : rto];
     remove_piece(Do ? from : to, dts);
     remove_piece(Do ? rfrom : rto, dts);
-    put_piece(make_piece(us, KING), Do ? to : from, dts);
-    put_piece(make_piece(us, ROOK), Do ? rto : rfrom, dts);
+    put_piece(make_piece(us, KING), Do ? to : from, dts, kslot);
+    put_piece(make_piece(us, ROOK), Do ? rto : rfrom, dts, rslot);
 }
 
 
@@ -2556,7 +2854,7 @@ bool Position::pos_is_ok() const {
         || (ep_square() != SQ_NONE && relative_rank(sideToMove, ep_square()) != RANK_6))
         assert(0 && "pos_is_ok: Default");
 
-    if (attacked_by(sideToMove, square<KING>(~sideToMove)))
+    if (attacked_on_board(board, sideToMove, square<KING>(~sideToMove)))
         assert(0 && "pos_is_ok: Kings");
 
     if (count<PAWN>(WHITE) > 8 || count<PAWN>(BLACK) > 8)
@@ -2639,12 +2937,46 @@ bool Position::pos_is_ok() const {
         // Known checkers must be right (they are lazy after the short do_move)
     if (st->checkersCnt != StateInfo::CheckersUnknown)
     {
-        const u8 cnt = st->checkersCnt;
-        const Square c0 = st->checkerSq[0], c1 = st->checkerSq[1];
-        compute_checkers();
-        if (cnt != st->checkersCnt || (cnt > 0 && c0 != st->checkerSq[0])
-            || (cnt > 1 && c1 != st->checkerSq[1]))
+        // (with the ray scan, not the attack table: the same set, in any order)
+        Square    ref[16];
+        const int n   = attackers_of(~sideToMove, square<KING>(sideToMove), ref);
+        const int cnt = st->checkersCnt;
+        if (std::min(n, 2) != cnt
+            || (cnt > 0 && std::find(ref, ref + n, st->checkerSq[0]) == ref + n)
+            || (cnt > 1 && (std::find(ref, ref + n, st->checkerSq[1]) == ref + n
+                            || st->checkerSq[0] == st->checkerSq[1])))
             assert(0 && "pos_is_ok: Checkers");
+    }
+
+    // The attack table and the slots: the stored table when it is valid; and,
+    // for one position in four (by key), the lazy computation now, so the
+    // incremental path is tested from ancestors 1..MaxAttDepth moves back
+    {
+        u16 used[COLOR_NB] = {0, 0};
+        for (Square sq = SQ_A1; sq <= SQ_H8; ++sq)
+        {
+            const Piece pc = board[sq];
+            if (pc == NO_PIECE)
+                continue;
+            const Color c   = color_of(pc);
+            const u16   bit = u16(1 << slotOf[sq]);
+            if (slotOf[sq] >= 16 || (used[c] & bit) || slotPc[c][slotOf[sq]] != pc)
+                assert(0 && "pos_is_ok: Slots");
+            used[c] |= bit;
+        }
+        for (Color c : {WHITE, BLACK})
+            if (used[c] != slotUsed[c])
+                assert(0 && "pos_is_ok: Slots used");
+        if (!st->attValid && (st->key & 3) == 0)
+            compute_attacks();
+        if (st->attValid && st->attOwner == posId)
+        {
+            u16 ref[COLOR_NB][SQUARE_NB];
+            reference_attacks(ref);
+            if (std::memcmp(ref, st->att, sizeof(ref)) || st->attAlive[WHITE] != slotUsed[WHITE]
+                || st->attAlive[BLACK] != slotUsed[BLACK])
+                assert(0 && "pos_is_ok: Attack table");
+        }
     }
 
     // Only the colours already computed (lazy blockers, see StateInfo)
@@ -2664,3 +2996,17 @@ bool Position::pos_is_ok() const {
 }
 
 }  // namespace Stockfish
+
+#ifdef MB_ATT_STATS
+namespace Stockfish {
+AttStats::~AttStats() {
+    u64 inc = 0;
+    for (u64 d : depth)
+        inc += d;
+    std::fprintf(stderr, "att: full %llu incremental %llu (", (unsigned long long) full, (unsigned long long) inc);
+    for (int i = 1; i <= Position::MaxAttDepth; ++i)
+        std::fprintf(stderr, " d%d %llu", i, (unsigned long long) depth[i]);
+    std::fprintf(stderr, ") dirty/inc %.2f\n", inc ? double(dirty) / inc : 0.0);
+}
+}
+#endif

@@ -46,6 +46,9 @@ u64 perft(Position& pos, Depth depth) {
     for (const auto& m : MoveList<LEGAL>(pos))
     {
         pos.do_move(m, st);
+#ifdef MB_ATT_FORCE
+        (void) pos.attacks(WHITE);  // timing test: an attack table at every node
+#endif
         cnt = depth <= 1 ? 1 : perft<false>(pos, depth - 1);
         nodes += cnt;
         pos.undo_move(m);
