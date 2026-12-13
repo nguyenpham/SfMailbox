@@ -205,7 +205,10 @@ class Position {
     u16        slots(Color c) const { return slotUsed[c]; }
     // The squares of the pieces of colour c in the slots 'sl', in square order
     int        slot_squares(Color c, u16 sl, Square* out) const;
-    static constexpr int MaxAttDepth = 4;
+#ifndef MB_ATT_DEPTH
+    #define MB_ATT_DEPTH 4
+#endif
+    static constexpr int MaxAttDepth = MB_ATT_DEPTH;
 
     // Properties of moves
     bool  legal(Move m) const;

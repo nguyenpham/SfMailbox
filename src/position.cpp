@@ -2364,6 +2364,31 @@ bool Position::see_ge(Move m, int threshold) const {
 
     assert(color_of(piece_on(from)) == sideToMove);
 
+#ifndef MB_NO_ATT
+    // With an attack table already made for this position: no enemy piece
+    // attacks 'to', and no enemy slider stands behind 'from' on the line
+    // from 'to' (an X-ray once 'from' is vacated): the move is safe, as the
+    // full exchange below would find (the opponent has no recapture)
+    if (st->attValid)
+    {
+        const Color them = ~sideToMove;
+        if (!st->att[them][to])
+        {
+            const u16 xs = st->att[them][from] & slider_slots(them);
+            if (!xs)
+                return true;
+            Square    sq[16];
+            const int n = slot_squares(them, xs, sq);
+            const int d = DirTo[from][to];
+            bool      x = false;
+            for (int i = 0; i < n; ++i)
+                x |= d >= 0 && DirTo[sq[i]][from] == d;
+            if (!x)
+                return true;
+        }
+    }
+#endif
+
     constexpr u64 Lane0 = 0x0101010101010101ULL;
     const Piece*  bd    = board.data();
     const __m512i B     = _mm512_loadu_si512(bd);

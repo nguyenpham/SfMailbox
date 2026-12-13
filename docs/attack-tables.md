@@ -1,0 +1,186 @@
+# Attack tables ("who attacks whom"), branch `attack-tables`
+
+An experiment on top of the SIMD mailbox: keep a table of which pieces attack every square,
+update it on the fly and lazily, and answer the search's attack questions from it instead of
+walking or gathering rays. This file is the design, how it is tested, and what it gave.
+Results: section 6.
+
+Contents:
+
+1. Idea and goal
+2. Data structure
+3. Updating it lazily
+4. The SIMD code (AVX-512 VBMI2)
+5. Who uses it
+6. Results
+7. Testing
+8. Build switches
+
+---
+
+## 1. Idea and goal
+
+The search and the NNUE ask the same questions all the time: is this square attacked, by
+whom, by which cheapest piece, what checks the king. The mailbox answers each question by
+looking at the board again: a ray gather for sliders, step tables for the others (design.md
+section 5). An attack table keeps the answers: one entry per square listing every piece that
+attacks it. A question then becomes a load of one 16-bit word.
+
+The classic cost of an attack table is updating it on every move. Two things keep that cost
+down here:
+
+* **Lazy**: nothing is done in `do_move`. A position computes its table the first time a
+  question needs it. Positions that are never asked anything (perft leaves, most quiescence
+  leaves) pay nothing.
+* **Incremental**: a table is built from the table of an earlier position (at most
+  `MaxAttDepth` = 4 moves back), by redoing only the pieces whose attacks may have changed.
+
+The rules of the port still hold: no bitboards of the position. The table is a per-square
+array (the attack table of classic mailbox programs). 64-bit masks over the square lanes of a
+vector appear only inside the SIMD code, as predicates in registers (section 4).
+
+## 2. Data structure
+
+### 2.1 Slots
+
+Every piece of a colour has a **slot**, 0..15 (a colour has at most 16 pieces; `set()` refuses
+a FEN with more). A piece keeps its slot while it moves; a promoted pawn keeps the pawn's slot;
+king and rook keep theirs when castling; a captured piece's slot is free until `undo_move` puts
+it back in **the same slot** (`StateInfo::capturedSlot`). Keeping slots exact through do and
+undo is what lets a table of an earlier position stay valid.
+
+Position members:
+
+| member | what | changes when |
+|---|---|---|
+| `slotOf[64]` | the slot of the piece on each square (stale on empty squares) | every move: one byte copy `slotOf[to] = slotOf[from]` |
+| `slotPc[2][16]` | the piece in each used slot | a piece is put on the board |
+| `slotUsed[2]` | the used slots per colour | a piece is put or removed |
+| `posId` | an id, new at every `set()` | `set()` |
+
+The square of a slot and the slots of a piece type are not stored: they are found when needed
+by vector compares (`slot_squares`, `slots(c, pt)`, `slider_slots(c)`; section 4.3). A first
+version stored them (`slotSq[2][16]`, `typeSlots[2][8]`). Those stores have addresses that
+depend on a load of `slotOf`, and they made perft 4-7 % slower, while the lookups are cheap
+where the table is used.
+
+### 2.2 The table
+
+```cpp
+struct StateInfo {
+    ...
+    u8  attValid;          // the table below is computed
+    u8  capturedSlot;      // the slot of capturedPiece (for undo_move)
+    u16 attAlive[2];       // slotUsed when the table was made
+    u64 attOwner;          // posId of the Position that made it
+    alignas(64) u16 att[2][64];   // att[c][s] bit i: the piece in slot i of colour c attacks s
+};
+```
+
+256 bytes, exactly 4 AVX-512 registers (colour x squares 0-31 / 32-63 as 16-bit lanes).
+"Attacks" means Stockfish's attacks: pawns attack their two capture squares, sliders every
+square up to and including the first occupied one on each ray, kings and knights their step
+squares.
+
+`attOwner` matters because a StateInfo can be copied from another Position: a search thread's
+`rootState` is a copy of the game's last state, whose slots were numbered by another Position
+object. A table is used only by the Position that made it (and `thread.cpp` clears `attValid`
+of the copied root state).
+
+## 3. Updating it lazily
+
+`Position::attacks(c)` returns `st->att[c]`, computing the table first when `attValid` is 0
+(`do_move` sets it to 0; `do_null_move` copies the state, table included: the board is the
+same).
+
+`compute_attacks()`:
+
+1. Walk back through `previous` to the nearest state that has a table of this Position, at
+   most `MaxAttDepth` moves, collecting the squares those moves changed
+   (`StateInfo::changedSq`, already kept for the lazy blockers: from, to, the e.p. square, the
+   castling rook squares). If there is none, compute in full: every piece is "dirty".
+2. The dirty slots, per colour:
+   * slots in use now but not then, or then but not now (`attAlive ^ slotUsed`: captures);
+   * the piece now standing on any changed square (it moved, was promoted, castled);
+   * every slider (bishop, rook, queen) that attacked a changed square in the old table: its
+     ray was opened or cut there.
+3. Copy the old table with the dirty slots' bits cleared, and add the attacks of the dirty
+   slots that are in use, on the current board.
+
+Why that is enough: a stepper's attacks change only when it moves. A slider's attacks change
+only when a square on its attacks changes. In a chain of moves, the first such change happens
+while its attacks are still those of the old table, so the changed square is in the old table's
+entry and the slider is redone (with the current board, which covers every later change too).
+
+Statistics (`-DMB_ATT_STATS`, bench 16 1 13, 1.9 M nodes): tables were computed at 510 k
+nodes (27 %), 18 k in full, the rest from 1 / 2 / 3 / 4 moves back: 350 k / 110 k / 22 k /
+10 k, with 2.2 pieces redone on average.
+
+## 4. The SIMD code (AVX-512 VBMI2)
+
+### 4.1 The attacks of one piece (`Mailbox::piece_attack_mask`)
+
+A 64-bit mask of the squares the piece attacks, made branch-free:
+
+* steppers: one compare of a constant 64-byte vector (`StepLesser[kind][s]`: the pawn, knight
+  and king step squares; kind 4 is "none", for sliders);
+* sliders: the ray gather of `fronts()` (one `vpermi2b` of the board through `Rays[s]`), the
+  front of each ray `first = k & ~(k - 0x01..01)`, every lane up to and including the front
+  `first | (first - 0x01..01)` of the piece's own directions (`AttDirs[pc]`, 0 for steppers),
+  then one more `vpermi2b` through `RayLaneOf[s]` maps ray lanes back to square lanes.
+
+### 4.2 Updating the table (`Position::attacks_from`)
+
+The old table is loaded into 4 registers and the dirty bits cleared (`vpandq` with the
+broadcast keep mask). For every dirty slot in use, its mask `m` is added to the two halves
+with one masked add each (`vpaddw` masked by `m` and `m >> 32`, adding the slot's bit, known to
+be clear: an add is an OR here). The 4 registers are stored once.
+
+### 4.3 Slot lookups
+
+* `slot_square_mask(bv, slotOf, c, sl)`: the squares of colour c whose slot is in `sl`: one
+  `vpermb` of the 16 slot bits (expanded to bytes by `vpmovm2b`) through `slotOf`, masked by
+  the squares holding a piece of colour c (two tests of the board vector).
+* `slots(c, pt)`: one 16-byte compare of `slotPc[c]` with the piece code;
+  `slider_slots(c)`: two compares of the piece types.
+
+## 5. Who uses it
+
+| question | before | with the table |
+|---|---|---|
+| checkers (`compute_checkers`) | the attackers scan (2 gathers) | `att[them][ksq]`, slots to squares |
+| king move legal (`attacked_by(c, s, vacated)`) | 2 gathers | `att[c][s]`, plus: no slider attacking the king from the opposite side of `s` |
+| castling path (`attacked_by(c, s)`) | 2 gathers per square | one word per square |
+| threats by lesser pieces (move picker) | a gather per rook and bishop, a min per knight and pawn | 4 lane tests (rook, bishop, knight, pawn) over the table |
+| SEE (`see_ge`), when the table is there | 2 gathers before the early exit | no enemy attacker of `to` and no enemy X-ray behind `from`: true at once |
+| evasions of knights, bishops, rooks, queens | a ray walk for every piece | for each target square (the checker, the squares between), the pieces attacking it |
+
+`pos_is_ok` keeps using the ray scans (`attacked_on_board`, `attackers_of`), so the debug
+checks compare the table against an independent method.
+
+## 6. Results
+
+(filled in at the end of the experiment)
+
+## 7. Testing
+
+* `python tests/verify.py` must pass, as for every change: the canonical bench equal to
+  Stockfish 19's tree (2331920), the perft suite, the debug build's asserts, and the scalar
+  build. The table answers must be exact: any difference changes the canonical tree.
+* `pos_is_ok` (debug builds, after every move) checks the slots against the board
+  (`slotOf`, `slotPc`, `slotUsed`) and, when the state has a table, compares it with
+  `reference_attacks()`, a table built the slow and obvious way (every piece against every
+  square with `piece_attacks`). For one position in four (chosen by the key) it also computes
+  the table lazily on the spot, so the incremental path is tested from ancestors 1 to 4 moves
+  back, not only from the parent.
+* Speed: `tests/bench_rr.py` (search) and the new `tests/perft_rr.py` (perft: Kiwipete perft
+  5 + start position perft 6, CPU cycles per node, a fresh process per run).
+
+## 8. Build switches
+
+| switch | effect |
+|---|---|
+| `-DMB_NO_ATT` | the table is never used (the slots are still kept): the old answers, for A/B tests in the same tree |
+| `-DMB_ATT_DEPTH=n` | how many moves back an incremental update may start (default 4) |
+| `-DMB_ATT_STATS` | prints at exit how often tables were computed, in full or from how far back |
+| `-DMB_ATT_FORCE` | perft computes a table at every node (to time the update) |

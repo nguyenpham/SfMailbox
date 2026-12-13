@@ -375,10 +375,39 @@ Move* generate_all(const Position& pos, Move* moveList) {
         }
 
         moveList = generate_pawn_moves<Us, Type>(pos, moveList, evTarget);
+#ifndef MB_NO_ATT
+        if constexpr (Type == EVASIONS)
+        {
+            // Attack table (in check it is always there: the checkers come
+            // from it): the knights, bishops, rooks and queens that can go to
+            // a target square are the ones attacking it (for an empty square
+            // an attack is a move; the checker's square is a capture)
+            const u16* att    = pos.attacks(Us);
+            const u16  pieces = pos.slots(Us) & ~pos.slots(Us, PAWN) & ~pos.slots(Us, KING);
+            const Square chk  = pos.checker_sq(0);
+            const int    d    = DirTo[ksq][chk];
+            auto add = [&](Square t) {
+                if (const u16 a = att[t] & pieces)
+                {
+                    Square    sq[16];
+                    const int n = pos.slot_squares(Us, a, sq);
+                    for (int i = 0; i < n; ++i)
+                        *moveList++ = Move(sq[i], t);
+                }
+            };
+            add(chk);
+            if (d >= 0)
+                for (const i8* r = ray(ksq, d); *r != chk; ++r)
+                    add(Square(*r));
+        }
+        else
+#endif
+        {
         moveList = generate_moves<Us, Type, KNIGHT>(pos, moveList, evTarget);
         moveList = generate_moves<Us, Type, BISHOP>(pos, moveList, evTarget);
         moveList = generate_moves<Us, Type, ROOK>(pos, moveList, evTarget);
         moveList = generate_moves<Us, Type, QUEEN>(pos, moveList, evTarget);
+        }
     }
 
     // King moves. SF: attacks_bb<KING>(ksq) & (Type == EVASIONS ? ~pieces(Us) : target)
