@@ -121,7 +121,7 @@ struct StateInfo {
     // and attOwner is the Position's id (a StateInfo copied from another
     // Position, as a thread's rootState, has another slot numbering).
     // attAlive[c]: the slots of colour c in use when the table was made.
-    u8          attValid;
+    u8          attValid;      // bit c: the table of colour c is computed (each colour is lazy)
     u8          capturedSlot;  // the slot of capturedPiece (for undo_move)
     u16         attAlive[COLOR_NB];
     u64         attOwner;
@@ -295,8 +295,8 @@ class Position {
     void compute_checkers() const;
     void compute_checkers_if_unknown() const;
     void compute_check_squares() const;
-    void compute_attacks() const;
-    void attacks_from(const StateInfo* anc, const u16* dirty) const;
+    void compute_attacks(Color c) const;
+    void attacks_from(const StateInfo* anc, Color c, u16 dirty) const;
     void reference_attacks(u16 (*out)[SQUARE_NB]) const;
     bool gives_direct_check_scalar(PieceType pt, Square to) const;
     // Board copies must be whole PieceArrays: the ray walks rely on the
@@ -572,8 +572,8 @@ inline u16 Position::slider_slots(Color c) const {
 }
 
 inline const u16* Position::attacks(Color c) const {
-    if (!st->attValid)
-        compute_attacks();
+    if (!(st->attValid & (1 << c)))
+        compute_attacks(c);
     return st->att[c];
 }
 

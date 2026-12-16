@@ -1219,25 +1219,27 @@ int Position::slot_squares(Color c, u16 sl, Square* out) const {
     return n;
 }
 
-void Position::compute_attacks() const {
+void Position::compute_attacks(Color c) const {
 
-    const StateInfo* a = st;
-    u16              dirty[COLOR_NB];
+    // Each colour's table is lazy on its own: the search asks only about the
+    // pieces of the side not to move (checkers, king-move legality, threats by
+    // lesser pieces, the SEE shortcut), so most positions make one colour only
+    const u8         bitC = u8(1 << c);
+    const StateInfo* a    = st;
+    u16              dirty;
     Square           ch[4 * MaxAttDepth];
     int              n = 0;
 
     for (int depth = 0;; ++depth)
     {
-        if (a->attValid && a->attOwner == posId)
+        if ((a->attValid & bitC) && a->attOwner == posId)
             break;
         if (depth == MaxAttDepth || !a->previous || a->attOwner != posId)
         {
 #ifdef MB_ATT_STATS
             attStats.full++;
 #endif
-            dirty[WHITE] = slotUsed[WHITE];
-            dirty[BLACK] = slotUsed[BLACK];
-            attacks_from(nullptr, dirty);
+            attacks_from(nullptr, c, slotUsed[c]);
             return;
         }
         for (int i = 0; i < a->nChanged; ++i)
@@ -1245,17 +1247,15 @@ void Position::compute_attacks() const {
         a = a->previous;
     }
 
-    const u16 sliders[COLOR_NB] = {slider_slots(WHITE), slider_slots(BLACK)};
+    const u16 sliders = slider_slots(c);
 
-    dirty[WHITE] = a->attAlive[WHITE] ^ slotUsed[WHITE];
-    dirty[BLACK] = a->attAlive[BLACK] ^ slotUsed[BLACK];
+    dirty = a->attAlive[c] ^ slotUsed[c];
     for (int i = 0; i < n; ++i)
     {
         const Square x = ch[i];
-        dirty[WHITE] |= a->att[WHITE][x] & sliders[WHITE];
-        dirty[BLACK] |= a->att[BLACK][x] & sliders[BLACK];
-        if (board[x] != NO_PIECE)
-            dirty[color_of(board[x])] |= u16(1 << slotOf[x]);
+        dirty |= a->att[c][x] & sliders;
+        if (board[x] != NO_PIECE && color_of(board[x]) == c)
+            dirty |= u16(1 << slotOf[x]);
     }
 #ifdef MB_ATT_STATS
     {
@@ -1263,90 +1263,78 @@ void Position::compute_attacks() const {
         for (const StateInfo* x = st; x != a; x = x->previous)
             depth++;
         attStats.depth[depth]++;
-        attStats.dirty += popcount(dirty[WHITE] & slotUsed[WHITE]) + popcount(dirty[BLACK] & slotUsed[BLACK]);
+        attStats.dirty += popcount(dirty & slotUsed[c]);
     }
 #endif
-    attacks_from(a, dirty);
+    attacks_from(a, c, dirty);
 }
 
-// st->att = anc->att (zero when anc is null) with the bits of the dirty
+// st->att[c] = anc->att[c] (zero when anc is null) with the bits of the dirty
 // slots cleared and the attacks of the dirty slots in use added
-void Position::attacks_from(const StateInfo* anc, const u16* dirty) const {
+void Position::attacks_from(const StateInfo* anc, Color c, u16 dirty) const {
 
 #ifdef MB_SIMD
-    // The table is 4 vector registers: colour c, squares 0-31 / 32-63 as 16-bit
-    // lanes. A slot's attacks come as a 64-bit lane mask (piece_attack_mask);
-    // adding them is one masked add per half (the bit is known to be clear).
-    __m512i lo[COLOR_NB], hi[COLOR_NB];
-    for (Color c : {WHITE, BLACK})
+    // The table of a colour is 2 vector registers: squares 0-31 / 32-63 as
+    // 16-bit lanes. A slot's attacks come as a 64-bit lane mask
+    // (piece_attack_mask); adding them is one masked add per half (the bit is
+    // known to be clear).
+    const __m512i keep = _mm512_set1_epi16(short(~dirty));
+    __m512i       lo   = anc ? _mm512_and_si512(_mm512_load_si512(anc->att[c]), keep) : _mm512_setzero_si512();
+    __m512i       hi   = anc ? _mm512_and_si512(_mm512_load_si512(anc->att[c] + 32), keep) : _mm512_setzero_si512();
+    const __m512i bv   = board_vec(board.data());
+    for (u64 d = slot_square_mask(bv, slotOf, c, dirty); d; d &= d - 1)
     {
-        const __m512i keep = _mm512_set1_epi16(short(~dirty[c]));
-        lo[c] = anc ? _mm512_and_si512(_mm512_load_si512(anc->att[c]), keep) : _mm512_setzero_si512();
-        hi[c] = anc ? _mm512_and_si512(_mm512_load_si512(anc->att[c] + 32), keep) : _mm512_setzero_si512();
+        const Square  sq  = Square(__builtin_ctzll(d));
+        const u64     m   = piece_attack_mask(bv, board[sq], sq);
+        const __m512i bit = _mm512_set1_epi16(short(1 << slotOf[sq]));
+        lo                = _mm512_mask_add_epi16(lo, __mmask32(m), lo, bit);
+        hi                = _mm512_mask_add_epi16(hi, __mmask32(m >> 32), hi, bit);
     }
-    const __m512i bv = board_vec(board.data());
-    for (Color c : {WHITE, BLACK})
-        for (u64 d = slot_square_mask(bv, slotOf, c, dirty[c]); d; d &= d - 1)
-        {
-            const Square  sq  = Square(__builtin_ctzll(d));
-            const u64     m   = piece_attack_mask(bv, board[sq], sq);
-            const __m512i bit = _mm512_set1_epi16(short(1 << slotOf[sq]));
-            lo[c]             = _mm512_mask_add_epi16(lo[c], __mmask32(m), lo[c], bit);
-            hi[c]             = _mm512_mask_add_epi16(hi[c], __mmask32(m >> 32), hi[c], bit);
-        }
-    for (Color c : {WHITE, BLACK})
-    {
-        _mm512_store_si512(st->att[c], lo[c]);
-        _mm512_store_si512(st->att[c] + 32, hi[c]);
-    }
+    _mm512_store_si512(st->att[c], lo);
+    _mm512_store_si512(st->att[c] + 32, hi);
 #else
-    for (Color c : {WHITE, BLACK})
+    if (anc)
+        for (int s = 0; s < SQUARE_NB; ++s)
+            st->att[c][s] = anc->att[c][s] & ~dirty;
+    else
+        std::memset(st->att[c], 0, sizeof(st->att[c]));
+    for (unsigned dm = dirty & slotUsed[c]; dm; dm &= dm - 1)
     {
-        if (anc)
-            for (int s = 0; s < SQUARE_NB; ++s)
-                st->att[c][s] = anc->att[c][s] & ~dirty[c];
-        else
-            std::memset(st->att[c], 0, sizeof(st->att[c]));
-    }
-    for (Color c : {WHITE, BLACK})
-        for (unsigned dm = dirty[c] & slotUsed[c]; dm; dm &= dm - 1)
+        const int    i   = __builtin_ctz(dm);
+        const Square sq  = slot_square_scalar(c, i);
+        const Piece  pc  = board[sq];
+        const u16    bit = u16(1 << i);
+        u16*         t   = st->att[c];
+        switch (type_of(pc))
         {
-            const int    i   = __builtin_ctz(dm);
-            const Square sq  = slot_square_scalar(c, i);
-            const Piece  pc  = board[sq];
-            const u16    bit = u16(1 << i);
-            u16*         t   = st->att[c];
-            switch (type_of(pc))
+        case PAWN :
+            for (const i8* x = PawnAttTo[c][sq].data(); *x >= 0; ++x)
+                t[*x] |= bit;
+            break;
+        case KNIGHT :
+            for (const i8* x = KnightTo[sq].data(); *x >= 0; ++x)
+                t[*x] |= bit;
+            break;
+        case KING :
+            for (const i8* x = KingTo[sq].data(); *x >= 0; ++x)
+                t[*x] |= bit;
+            break;
+        default : {
+            const PieceType pt = type_of(pc);
+            for (int dd = pt == BISHOP ? 4 : 0; dd < (pt == ROOK ? 4 : 8); ++dd)
             {
-            case PAWN :
-                for (const i8* x = PawnAttTo[c][sq].data(); *x >= 0; ++x)
-                    t[*x] |= bit;
-                break;
-            case KNIGHT :
-                for (const i8* x = KnightTo[sq].data(); *x >= 0; ++x)
-                    t[*x] |= bit;
-                break;
-            case KING :
-                for (const i8* x = KingTo[sq].data(); *x >= 0; ++x)
-                    t[*x] |= bit;
-                break;
-            default : {
-                const PieceType pt = type_of(pc);
-                for (int dd = pt == BISHOP ? 4 : 0; dd < (pt == ROOK ? 4 : 8); ++dd)
-                {
-                    const i8* r = ray(sq, dd);
-                    for (; board[*r] == NO_PIECE; ++r)
-                        t[*r] |= bit;
-                    if (*r != RAY_END)
-                        t[*r] |= bit;
-                }
-            }
+                const i8* r = ray(sq, dd);
+                for (; board[*r] == NO_PIECE; ++r)
+                    t[*r] |= bit;
+                if (*r != RAY_END)
+                    t[*r] |= bit;
             }
         }
+        }
+    }
 #endif
-    st->attAlive[WHITE] = slotUsed[WHITE];
-    st->attAlive[BLACK] = slotUsed[BLACK];
-    st->attValid        = 1;
+    st->attAlive[c] = slotUsed[c];
+    st->attValid |= u8(1 << c);
 }
 
 // The attack table computed the slow and obvious way, for pos_is_ok()
@@ -2416,7 +2404,7 @@ bool Position::see_ge(Move m, int threshold) const {
         const Color them = ~sideToMove;
         if (!attacks(them)[to])
 #else
-    if (st->attValid)
+    if (st->attValid & (1 << ~sideToMove))
     {
         const Color them = ~sideToMove;
         if (!st->att[them][to])
@@ -3040,15 +3028,16 @@ bool Position::pos_is_ok() const {
         for (Color c : {WHITE, BLACK})
             if (used[c] != slotUsed[c])
                 assert(0 && "pos_is_ok: Slots used");
-        if (!st->attValid && (st->key & 3) == 0)
-            compute_attacks();
+        if ((st->key & 3) == 0)
+            (void) attacks(Color((st->key >> 2) & 1));
         if (st->attValid && st->attOwner == posId)
         {
             u16 ref[COLOR_NB][SQUARE_NB];
             reference_attacks(ref);
-            if (std::memcmp(ref, st->att, sizeof(ref)) || st->attAlive[WHITE] != slotUsed[WHITE]
-                || st->attAlive[BLACK] != slotUsed[BLACK])
-                assert(0 && "pos_is_ok: Attack table");
+            for (Color c : {WHITE, BLACK})
+                if ((st->attValid & (1 << c))
+                    && (std::memcmp(ref[c], st->att[c], sizeof(ref[c])) || st->attAlive[c] != slotUsed[c]))
+                    assert(0 && "pos_is_ok: Attack table");
         }
     }
 
