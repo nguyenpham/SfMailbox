@@ -47,7 +47,7 @@ u64 perft(Position& pos, Depth depth) {
     {
         pos.do_move(m, st);
 #ifdef MB_ATT_FORCE
-        (void) pos.attacks(WHITE);  // timing test: an attack table at every node
+        (void) pos.attackers_mask(WHITE, SQ_A1);  // timing test: an attack table at every node
 #endif
         cnt = depth <= 1 ? 1 : perft<false>(pos, depth - 1);
         nodes += cnt;

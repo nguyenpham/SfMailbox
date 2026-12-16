@@ -950,10 +950,9 @@ bool Position::attacked_by(Color c, Square s, Square vacated) const {
     // through it to s. Only for s next to 'vacated' (king moves).
     {
         assert(StepFlags[vacated][s] & STEP_KING);
-        const u16* t = attacks(c);
-        if (t[s])
+        if (attackers_mask(c, s))
             return true;
-        const u16 a = t[vacated];
+        const u16 a = attackers_mask(c, vacated);
         if (!a)
             return false;
         const u16 sl = a & slider_slots(c);
@@ -1023,7 +1022,25 @@ int Position::attackers_of(Color c, Square s, Square* out) const {
 // SF: the threatByLesser[] bitboards built from attacks_by<PAWN..ROOK>(c)
 void Position::lesser_threats(Color c, u8* out) const {
 
-#if defined(MB_SIMD) && !defined(MB_NO_ATT)
+#if defined(MB_SIMD) && !defined(MB_NO_ATT) && defined(MB_ATT_T)
+    // Transposed attack table: per type (rook, bishop, knight, pawn: the lower
+    // ones overwrite) the union of the attack sets of its slots, one masked
+    // OR reduction per half of the table
+    {
+        const u64*    a   = attack_sets(c);
+        const __m512i lo  = _mm512_load_si512(a), hi = _mm512_load_si512(a + 8);
+        __m512i       acc = _mm512_set1_epi8(7);
+        for (PieceType pt : {ROOK, BISHOP, KNIGHT, PAWN})
+        {
+            const u16 sl = slots(c, pt);
+            const u64 m  = u64(_mm512_mask_reduce_or_epi64(__mmask8(sl), lo))
+                        | u64(_mm512_mask_reduce_or_epi64(__mmask8(sl >> 8), hi));
+            acc          = _mm512_mask_mov_epi8(acc, m, _mm512_set1_epi8(char(pt)));
+        }
+        _mm512_storeu_si512(out, acc);
+        return;
+    }
+#elif defined(MB_SIMD) && !defined(MB_NO_ATT)
     // Attack table: per type (rook, bishop, knight, pawn: the lower ones
     // overwrite) the squares whose entry has a slot of that type, one 16-bit
     // lane test per half of the table
@@ -1082,7 +1099,22 @@ void Position::lesser_threats(Color c, u8* out) const {
     }
 #endif
 
-#ifndef MB_NO_ATT
+#if !defined(MB_NO_ATT) && defined(MB_ATT_T)
+    // Transposed attack table, scalar: the union of each type's attack sets
+    {
+        const u64* a = attack_sets(c);
+        std::memset(out, 7, SQUARE_NB);
+        for (PieceType pt : {ROOK, BISHOP, KNIGHT, PAWN})
+        {
+            u64 m = 0;
+            for (unsigned sl = slots(c, pt); sl; sl &= sl - 1)
+                m |= a[__builtin_ctz(sl)];
+            for (; m; m &= m - 1)
+                out[__builtin_ctzll(m)] = u8(pt);
+        }
+        return;
+    }
+#elif !defined(MB_NO_ATT)
     // Attack table, scalar: the lowest type among the slots of each entry
     {
         const u16* t = attacks(c);
@@ -1218,6 +1250,149 @@ int Position::slot_squares(Color c, u16 sl, Square* out) const {
 #endif
     return n;
 }
+
+#ifdef MB_ATT_T
+// Transposed table (atk[c][slot] = attack set of the piece in the slot).
+// Same lazy, incremental scheme as the per-square form below: the dirty slots
+// are the ones that appeared or disappeared, the pieces of c now on a changed
+// square, and the sliders whose old attack set contains a changed square (one
+// vector test per half of the table against the changed squares). Each dirty
+// slot in use gets its new set (piece_attack_mask), unused slots 0.
+void Position::compute_attacks(Color c) const {
+
+    const u8         bitC = u8(1 << c);
+    const StateInfo* a    = st;
+    u64              chm  = 0;
+
+    for (int depth = 0;; ++depth)
+    {
+        if ((a->attValid & bitC) && a->attOwner == posId)
+            break;
+        if (depth == MaxAttDepth || !a->previous || a->attOwner != posId)
+        {
+#ifdef MB_ATT_STATS
+            attStats.full++;
+#endif
+            attacks_from(nullptr, c, slotUsed[c]);
+            return;
+        }
+        for (int i = 0; i < a->nChanged; ++i)
+            chm |= 1ULL << a->changedSq[i];
+        a = a->previous;
+    }
+
+    u16 dirty = (a->attAlive[c] ^ slotUsed[c]) | (sets_meeting(a->atk[c], chm) & slider_slots(c));
+#ifdef MB_SIMD
+    // the pieces of c standing on a changed square (moved, promoted,
+    // castled): their slots (at most 2-4 squares, a short loop)
+    const __m512i   bv  = board_vec(board.data());
+    const u64       blk = _mm512_test_epi8_mask(bv, _mm512_set1_epi8(8));
+    const u64       occ = _mm512_test_epi8_mask(bv, bv);
+    for (u64 m = chm & occ & (c == WHITE ? ~blk : blk); m; m &= m - 1)
+        dirty |= u16(1 << slotOf[__builtin_ctzll(m)]);
+#else
+    for (u64 m = chm; m; m &= m - 1)
+    {
+        const Square x = Square(__builtin_ctzll(m));
+        if (board[x] != NO_PIECE && color_of(board[x]) == c)
+            dirty |= u16(1 << slotOf[x]);
+    }
+#endif
+#ifdef MB_ATT_STATS
+    {
+        int depth = 0;
+        for (const StateInfo* x = st; x != a; x = x->previous)
+            depth++;
+        attStats.depth[depth]++;
+        attStats.dirty += popcount(dirty & slotUsed[c]);
+    }
+#endif
+    attacks_from(a, c, dirty);
+}
+
+void Position::attacks_from(const StateInfo* anc, Color c, u16 dirty) const {
+
+#ifdef MB_SIMD
+    // The 16 sets of a colour are 2 vector registers; a dirty slot's lane is
+    // replaced by a masked broadcast of its new set, unused slots are zeroed
+    const u16     used = slotUsed[c];
+    __m512i       lo   = anc ? _mm512_load_si512(anc->atk[c]) : _mm512_setzero_si512();
+    __m512i       hi   = anc ? _mm512_load_si512(anc->atk[c] + 8) : _mm512_setzero_si512();
+    const __m512i bv   = board_vec(board.data());
+    for (u64 d = slot_square_mask(bv, slotOf, c, dirty); d; d &= d - 1)
+    {
+        const Square sq = Square(__builtin_ctzll(d));
+        const int    i  = slotOf[sq];
+        const long long m = (long long) piece_attack_mask(bv, board[sq], sq);
+        if (i < 8)
+            lo = _mm512_mask_set1_epi64(lo, __mmask8(1 << i), m);
+        else
+            hi = _mm512_mask_set1_epi64(hi, __mmask8(1 << (i - 8)), m);
+    }
+    _mm512_store_si512(st->atk[c], _mm512_maskz_mov_epi64(__mmask8(used), lo));
+    _mm512_store_si512(st->atk[c] + 8, _mm512_maskz_mov_epi64(__mmask8(used >> 8), hi));
+#else
+    for (int i = 0; i < 16; ++i)
+        st->atk[c][i] = anc && !(dirty >> i & 1) && (slotUsed[c] >> i & 1) ? anc->atk[c][i] : 0;
+    for (unsigned dm = dirty & slotUsed[c]; dm; dm &= dm - 1)
+    {
+        const int    i  = __builtin_ctz(dm);
+        const Square sq = slot_square_scalar(c, i);
+        const Piece  pc = board[sq];
+        u64          m  = 0;
+        switch (type_of(pc))
+        {
+        case PAWN :
+            for (const i8* x = PawnAttTo[c][sq].data(); *x >= 0; ++x)
+                m |= 1ULL << *x;
+            break;
+        case KNIGHT :
+            for (const i8* x = KnightTo[sq].data(); *x >= 0; ++x)
+                m |= 1ULL << *x;
+            break;
+        case KING :
+            for (const i8* x = KingTo[sq].data(); *x >= 0; ++x)
+                m |= 1ULL << *x;
+            break;
+        default : {
+            const PieceType pt = type_of(pc);
+            for (int dd = pt == BISHOP ? 4 : 0; dd < (pt == ROOK ? 4 : 8); ++dd)
+            {
+                const i8* r = ray(sq, dd);
+                for (; board[*r] == NO_PIECE; ++r)
+                    m |= 1ULL << *r;
+                if (*r != RAY_END)
+                    m |= 1ULL << *r;
+            }
+        }
+        }
+        st->atk[c][i] = m;
+    }
+#endif
+    st->attAlive[c] = slotUsed[c];
+    st->attValid |= u8(1 << c);
+}
+
+// The transposed table computed the slow and obvious way, for pos_is_ok()
+void Position::reference_attacks(u64 (*out)[16]) const {
+
+    std::memset(out, 0, sizeof(u64) * COLOR_NB * 16);
+    for (Square s = SQ_A1; s <= SQ_H8; ++s)
+    {
+        const Piece pc = board[s];
+        if (pc == NO_PIECE)
+            continue;
+        for (Square t = SQ_A1; t <= SQ_H8; ++t)
+        {
+            const bool hit = type_of(pc) == PAWN ? pawn_attacks(color_of(pc), s, t)
+                                                 : s != t && piece_attacks(board.data(), type_of(pc), s, t, SQ_NONE);
+            if (hit)
+                out[color_of(pc)][slotOf[s]] |= 1ULL << t;
+        }
+    }
+}
+
+#else  // per-square table
 
 void Position::compute_attacks(Color c) const {
 
@@ -1355,6 +1530,8 @@ void Position::reference_attacks(u16 (*out)[SQUARE_NB]) const {
         }
     }
 }
+
+#endif  // MB_ATT_T
 
 // Tests whether a pseudo-legal move is legal
 bool Position::legal(Move m) const {
@@ -2402,15 +2579,15 @@ bool Position::see_ge(Move m, int threshold) const {
     if (true)
     {
         const Color them = ~sideToMove;
-        if (!attacks(them)[to])
+        if (!attackers_mask(them, to))
 #else
-    if (st->attValid & (1 << ~sideToMove))
+    if (attack_known(~sideToMove))
     {
         const Color them = ~sideToMove;
-        if (!st->att[them][to])
+        if (!known_attackers(them, to))
 #endif
         {
-            const u16 xs = st->att[them][from] & slider_slots(them);
+            const u16 xs = known_attackers(them, from) & slider_slots(them);
             if (!xs)
                 return true;
             Square    sq[16];
@@ -3029,14 +3206,22 @@ bool Position::pos_is_ok() const {
             if (used[c] != slotUsed[c])
                 assert(0 && "pos_is_ok: Slots used");
         if ((st->key & 3) == 0)
-            (void) attacks(Color((st->key >> 2) & 1));
+            (void) attackers_mask(Color((st->key >> 2) & 1), SQ_A1);
         if (st->attValid && st->attOwner == posId)
         {
+#ifdef MB_ATT_T
+            u64 ref[COLOR_NB][16];
+            reference_attacks(ref);
+            for (Color c : {WHITE, BLACK})
+                if ((st->attValid & (1 << c))
+                    && (std::memcmp(ref[c], st->atk[c], sizeof(ref[c])) || st->attAlive[c] != slotUsed[c]))
+#else
             u16 ref[COLOR_NB][SQUARE_NB];
             reference_attacks(ref);
             for (Color c : {WHITE, BLACK})
                 if ((st->attValid & (1 << c))
                     && (std::memcmp(ref[c], st->att[c], sizeof(ref[c])) || st->attAlive[c] != slotUsed[c]))
+#endif
                     assert(0 && "pos_is_ok: Attack table");
         }
     }

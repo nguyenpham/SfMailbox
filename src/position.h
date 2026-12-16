@@ -54,6 +54,13 @@
 #include <string>
 
 #include "mailbox.h"
+
+// Attack table layout (docs/attack-tables.md): by default the transposed form,
+// one attack set per piece slot (StateInfo::atk); -DMB_ATT_U16 selects the
+// per-square form (StateInfo::att, one 16-bit attacker set per square).
+#ifndef MB_ATT_U16
+    #define MB_ATT_T
+#endif
 #include "types.h"
 
 namespace Stockfish {
@@ -125,7 +132,13 @@ struct StateInfo {
     u8          capturedSlot;  // the slot of capturedPiece (for undo_move)
     u16         attAlive[COLOR_NB];
     u64         attOwner;
+#ifdef MB_ATT_T
+    // Transposed: atk[c][i] = the squares attacked by the piece in slot i of
+    // colour c, as a 64-bit set (bit s = square s); 0 for unused slots
+    alignas(64) u64 atk[COLOR_NB][16];
+#else
     alignas(64) u16 att[COLOR_NB][SQUARE_NB];
+#endif
 };
 
 
@@ -201,8 +214,21 @@ class Position {
     // The squares of a set of slots and the slots of a piece type are found
     // from these by vector compares when needed (slot_squares, slots), so
     // making a move costs one byte copy more than without the table.
+#ifdef MB_ATT_T
+    const u64* attack_sets(Color c) const;  // atk[c], computed when needed
+    // The slots of colour c whose attack set meets 'sqs' (one bit: the
+    // attackers of that square). Two vector tests in the SIMD build.
+    static u16 sets_meeting(const u64* a, u64 sqs);
+    u16        attackers_mask(Color c, Square s) const { return sets_meeting(attack_sets(c), 1ULL << s); }
+    // The same, from a table already made (SEE: only when there is one)
+    bool       attack_known(Color c) const { return st->attValid & (1 << c); }
+    u16        known_attackers(Color c, Square s) const { return sets_meeting(st->atk[c], 1ULL << s); }
+#else
     const u16* attacks(Color c) const;
     u16        attackers_mask(Color c, Square s) const { return attacks(c)[s]; }
+    bool       attack_known(Color c) const { return st->attValid & (1 << c); }
+    u16        known_attackers(Color c, Square s) const { return st->att[c][s]; }
+#endif
     int        slot_of(Square s) const { return slotOf[s]; }
     u16        slots(Color c, PieceType pt) const;
     u16        slider_slots(Color c) const;
@@ -297,7 +323,11 @@ class Position {
     void compute_check_squares() const;
     void compute_attacks(Color c) const;
     void attacks_from(const StateInfo* anc, Color c, u16 dirty) const;
+#ifdef MB_ATT_T
+    void reference_attacks(u64 (*out)[16]) const;
+#else
     void reference_attacks(u16 (*out)[SQUARE_NB]) const;
+#endif
     bool gives_direct_check_scalar(PieceType pt, Square to) const;
     // Board copies must be whole PieceArrays: the ray walks rely on the
     // OFFBOARD sentinel in entry 64 (a 64-entry copy once made them read past
@@ -571,11 +601,32 @@ inline u16 Position::slider_slots(Color c) const {
 #endif
 }
 
+#ifdef MB_ATT_T
+inline const u64* Position::attack_sets(Color c) const {
+    if (!(st->attValid & (1 << c)))
+        compute_attacks(c);
+    return st->atk[c];
+}
+
+inline u16 Position::sets_meeting(const u64* a, u64 sqs) {
+#ifdef MB_SIMD
+    const __m512i b = _mm512_set1_epi64((long long) sqs);
+    return u16(_mm512_test_epi64_mask(_mm512_load_si512(a), b)
+               | unsigned(_mm512_test_epi64_mask(_mm512_load_si512(a + 8), b)) << 8);
+#else
+    u16 m = 0;
+    for (int i = 0; i < 16; ++i)
+        m |= u16((a[i] & sqs) != 0) << i;
+    return m;
+#endif
+}
+#else
 inline const u16* Position::attacks(Color c) const {
     if (!(st->attValid & (1 << c)))
         compute_attacks(c);
     return st->att[c];
 }
+#endif
 
 inline void Position::put_piece(Piece pc, Square s, DirtyThreats* const dts, int slot) {
     board[s] = pc;

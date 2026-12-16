@@ -348,7 +348,7 @@ Move* generate_moves(const Position& pos, Move* moveList, const u8* evTarget) {
 }
 
 
-#if defined(MB_SIMD) && !defined(MB_NO_ATT)
+#if defined(MB_SIMD) && !defined(MB_NO_ATT) && !defined(MB_ATT_T)
 // Quiet moves of the knights, bishops, rooks, queens and the king from the
 // attack table: a piece's targets are the empty squares whose entry has its
 // slot bit (two 16-bit lane tests), packed with one compress of the square
@@ -433,12 +433,11 @@ Move* generate_all(const Position& pos, Move* moveList) {
             // from it): the knights, bishops, rooks and queens that can go to
             // a target square are the ones attacking it (for an empty square
             // an attack is a move; the checker's square is a capture)
-            const u16* att    = pos.attacks(Us);
             const u16  pieces = pos.slots(Us) & ~pos.slots(Us, PAWN) & ~pos.slots(Us, KING);
             const Square chk  = pos.checker_sq(0);
             const int    d    = DirTo[ksq][chk];
             auto add = [&](Square t) {
-                if (const u16 a = att[t] & pieces)
+                if (const u16 a = pos.attackers_mask(Us, t) & pieces)
                 {
                     Square    sq[16];
                     const int n = pos.slot_squares(Us, a, sq);
@@ -453,12 +452,12 @@ Move* generate_all(const Position& pos, Move* moveList) {
         }
         else
 #endif
-#if defined(MB_SIMD) && !defined(MB_NO_ATT) && defined(MB_ATT_QUIETS)
+#if defined(MB_SIMD) && !defined(MB_NO_ATT) && defined(MB_ATT_QUIETS) && !defined(MB_ATT_T)
         if constexpr (Type == QUIETS)
             moveList = pieces_from_table<Us, QUIETS>(pos, moveList);
         else
 #endif
-#if defined(MB_SIMD) && !defined(MB_NO_ATT) && defined(MB_ATT_CAPTURES)
+#if defined(MB_SIMD) && !defined(MB_NO_ATT) && defined(MB_ATT_CAPTURES) && !defined(MB_ATT_T)
         if constexpr (Type == CAPTURES)
             moveList = pieces_from_table<Us, CAPTURES>(pos, moveList);
         else
@@ -472,12 +471,12 @@ Move* generate_all(const Position& pos, Move* moveList) {
     }
 
     // King moves. SF: attacks_bb<KING>(ksq) & (Type == EVASIONS ? ~pieces(Us) : target)
-#if defined(MB_SIMD) && !defined(MB_NO_ATT) && defined(MB_ATT_QUIETS)
+#if defined(MB_SIMD) && !defined(MB_NO_ATT) && defined(MB_ATT_QUIETS) && !defined(MB_ATT_T)
     if constexpr (Type == QUIETS)
         ;  // done by pieces_from_table
     else
 #endif
-#if defined(MB_SIMD) && !defined(MB_NO_ATT) && defined(MB_ATT_CAPTURES)
+#if defined(MB_SIMD) && !defined(MB_NO_ATT) && defined(MB_ATT_CAPTURES) && !defined(MB_ATT_T)
     if constexpr (Type == CAPTURES)
         ;  // done by pieces_from_table
     else

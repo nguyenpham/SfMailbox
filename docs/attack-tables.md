@@ -15,6 +15,12 @@ Results: section 7.
 > table evasions are now off by default (`MB_ATT_EVASIONS` turns them on). The branch is kept as
 > a documented negative result and is not merged.
 
+> **Follow-up 2026-12-16 (branch `atk-transposed`, section 11):** two more ideas tried: the
+> transposed table (one 64-bit attack set per piece slot) and a lazy table per colour (the
+> search only asks about the side not to move). Both exact; both 1.017-1.019 of main on the
+> same tree, within the code-layout noise (about +-1.5 %). The table's whole cost and its whole
+> saving are each about 1.5 % of the bench, so no layout of it can give much more.
+
 Contents:
 
 1. Idea and goal
@@ -27,6 +33,7 @@ Contents:
 8. Testing
 9. Build switches
 10. Steps
+11. Follow-up: transposed table, lazy per colour (2026-12-16)
 
 ---
 
@@ -318,6 +325,7 @@ saves little.
 | `-DMB_ATT_SEE_FORCE` | experiment: SEE computes the table when it is missing |
 | `-DMB_ATT_QUIETS` | experiment: quiet piece moves from the table (SIMD build) |
 | `-DMB_ATT_CAPTURES` | experiment: piece captures from the table (SIMD build) |
+| `-DMB_ATT_U16` | branch `atk-transposed`: the per-square table (`att[2][64]`, section 2.2) instead of the transposed one (section 11) |
 | `-DMB_ATT_EVASIONS` | evasions of N, B, R, Q from the table (on in steps 2-5; changes the move order, so the release tree; off by default since the correction) |
 
 ## 10. Steps
@@ -331,3 +339,117 @@ Branch `attack-tables`, each step exact (`verify.py` passed):
 | `5e45ab8` | 3: blocker flags | 1.06-1.07 |
 | `3849059` | 4: blockers without `vpcompressb`; experiments behind switches | 1.07-1.08 |
 | `9950b33` | 5: scalar slot lookups through the piece lists | (scalar 0.92 -> 1.03) |
+
+## 11. Follow-up: transposed table, lazy per colour (2026-12-16)
+
+Branch `atk-transposed` (from `attack-tables` `efa099f`). Two suggestions sent to the owner:
+
+1. **Transpose the table**: one attack set per piece instead of one attacker set per square,
+   `alignas(64) u64 atk[2][16]` (`atk[c][i]`: the squares attacked by the piece in slot i of
+   colour c). Same 256 bytes. A moved piece rewrites one entry; the sliders to redo are those
+   whose set contains a changed square (one `vptestmq` per half of a colour against the
+   changed squares); "who attacks s" is the same test with bit s, and gives exactly the old
+   `att[c][s]`.
+2. **Keep the per-square form, both colours in one u32 per square**, so adding or removing a
+   piece's attacks is 2-4 masked vector ops instead of a loop over squares.
+
+and, for either, **update lazily, keeping only the side to move's attacks current in QS**.
+
+### 11.1 What was built
+
+* **Step A (`4fc0b17`), lazy per colour.** `attValid` became one bit per colour and
+  `compute_attacks(c)` makes only colour c, from the nearest earlier state that has colour c.
+  Every question the search asks is about the side *not* to move (checkers, king-move
+  legality, threats by lesser pieces for the move picker, the SEE shortcut), so a position
+  now makes one colour's table, and the ancestor is usually two plies back (the parent made
+  the other colour). This is hgm's "keep only one side current", generalised: nothing is kept
+  current, each colour is made when asked.
+* **Step B, the transposed table** (default on this branch; `-DMB_ATT_U16` gives step A's
+  per-square form for A/B tests in the same tree). `StateInfo::atk[2][16]`, unused slots 0.
+  * Dirty slots: slots that appeared or disappeared, the slots of the pieces of c now on a
+    changed square, and `sets_meeting(old atk[c], changed squares) & sliders`: two
+    `vptestmq` against the broadcast set of changed squares.
+  * Update: the colour's 2 registers are loaded from the ancestor, each dirty slot's lane is
+    replaced by a masked broadcast of its new set (`piece_attack_mask`, as before), unused
+    lanes zeroed (`vmovdqa64` zero-masked by `slotUsed`), 2 stores.
+  * `attackers_mask(c, s)`: `sets_meeting(atk[c], 1 << s)`, two `vptestmq` + `kshift/kor`
+    (in place of one 16-bit load).
+  * Threats by lesser pieces: per type the OR of its slots' sets (`_mm512_mask_reduce_or_epi64`
+    per half), then one masked byte move of the type into the 64 square lanes.
+  * Scalar build: the same with loops. `pos_is_ok` compares with `reference_attacks` (now per
+    slot).
+  * The table move experiments (`MB_ATT_QUIETS`, `MB_ATT_CAPTURES`) need the per-square form
+    and are compiled only with `-DMB_ATT_U16`. `MB_ATT_EVASIONS` works with both.
+* **Idea 2 was not built separately.** Its mechanism, adding a piece's attacks with masked
+  vector ops from its attack set, is what `attacks_from` already did (section 4.2: one masked
+  `vpaddw` per half per dirty piece, the clearing one `vpandq` for all dirty pieces). Packing
+  both colours into one u32 per square works against the lazy-per-colour scheme, which makes
+  one colour only; and the eager both-colour table is the `efa099f` row below.
+
+All builds pass `verify.py` (canonical bench 2331920, perft suite, debug asserts including the
+table check, scalar build), and the release builds search the same tree as main
+(1,900,798 nodes for `bench 16 1 13`).
+
+### 11.2 Speed (bench)
+
+Pinned (`BENCH_AFFINITY=0x30`; the NhatMinh gen kept off logical CPUs 4-7 meanwhile), 20
+rounds, `tests/bench_rr.py`, per-round median vs main (`0ac5c3c`):
+
+| build | run 1 | run 2 | run 3 |
+|---|---|---|---|
+| main | 1.000 | 1.000 | 1.000 |
+| `attack-tables` `efa099f` (both colours, per square) | 1.014 | 1.014 | |
+| step A: lazy per colour, per square (`-DMB_ATT_U16`) | 1.020 | 1.019 | 1.019 |
+| step B: lazy per colour, transposed | | 1.017 | 1.017 |
+| step B, `MB_ATT_SEE_FORCE` (SEE makes the table when missing) | | | 1.017 |
+| step B, `MB_ATT_DEPTH=8` | | | 1.002 |
+
+Reading:
+
+* `efa099f` measured 0.988 of main on 2026-12-13 and 1.014 today: the same pair, other
+  conditions. `MB_ATT_DEPTH=8` changes almost nothing that runs (below) and moved by 1.5 %.
+  So differences up to about 1.5 % between these builds are code placement and load, not the
+  ideas. All of them are **about 1.01-1.02 of main**, i.e. 0.86-0.87 of SF19's bench speed.
+* Laziness per colour helps a little (A vs `efa099f`, +0.5 %), the transposed form does not
+  (B vs A, -0.2 %: a lookup is two vector tests instead of one load, the update is one
+  broadcast instead of two masked adds, the dirty test is two tests instead of a load per
+  changed square: about even).
+
+Table statistics (`-DMB_ATT_STATS`, step B, `bench 16 1 13`, 1.9 M nodes): 510 k one-colour
+tables (the old scheme made 510 k two-colour tables), 450 k incremental, almost all from two
+plies back (383 k) or four (68 k), 60 k in full (the colour asked was last made more than
+`MaxAttDepth` = 4 plies back); 1.63 pieces redone per incremental table. With depth 8: 39 k in
+full.
+
+### 11.3 Why no layout of the table can give much
+
+Sampled profile, `bench 16 1 16` (about 5,500 engine samples each, so +-0.3 % on these lines):
+
+| function | main | step B |
+|---|---|---|
+| `compute_attacks` + `attacks_from` (the table) | - | 1.4 % |
+| `legal` | 2.7 % | 2.1 % |
+| `gives_check` | 2.5 % | 1.5 % (the blocker flags, section 6, not the table) |
+| `compute_checkers` | 0.7 % | (inlined, small) |
+| `lesser_threats` | 0.45 % | (inlined into the move picker) |
+| `update_piece_threats` (NNUE threat features in `do_move`) | 4.5 % | 4.0 % |
+
+Everything the table answers costs main about 4 % of the bench; making the table costs about
+1.4 %. Whatever its layout, the table can at best take part of those 4 % away, and it does:
+the net is the +1-2 % above. A 2 % speed difference is worth about 1-2 Elo at 10+0.1, below
+what a 2,000-game match can show (+-7). **No match was run.** The -16.5 Elo of the
+`attack-tables` match came from the reordered evasions (another tree, section 7.0), not from
+the table's cost; main is at -6.3.
+
+**The NNUE threat features from the table** (the suggestion: "what attacks what" becomes
+`atk[c][i] & their pieces`): `update_piece_threats` runs in every `do_move` (4-4.5 %, about
+110 cycles per node), and would need both colours' tables at every node, not at 27 % of them.
+A table of both colours at every node costs about 130 cycles per node (section 7.2,
+`MB_ATT_FORCE`, measured on perft, where it is the cheapest case: always from the parent), more
+than the whole of `update_piece_threats`. Not built.
+
+### 11.4 Conclusion
+
+Exact and slightly faster than main (1.01-1.02, inside the noise of the method), but not a
+step that changes the result against Stockfish 19. The branch stays a documented experiment
+and is not merged; main is unchanged.
