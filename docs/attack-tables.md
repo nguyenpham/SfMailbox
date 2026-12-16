@@ -357,14 +357,14 @@ and, for either, **update lazily, keeping only the side to move's attacks curren
 
 ### 11.1 What was built
 
-* **Step A (`4fc0b17`), lazy per colour.** `attValid` became one bit per colour and
+* **Step A (`7bc83e8`), lazy per colour.** `attValid` became one bit per colour and
   `compute_attacks(c)` makes only colour c, from the nearest earlier state that has colour c.
   Every question the search asks is about the side *not* to move (checkers, king-move
   legality, threats by lesser pieces for the move picker, the SEE shortcut), so a position
   now makes one colour's table, and the ancestor is usually two plies back (the parent made
   the other colour). This is hgm's "keep only one side current", generalised: nothing is kept
   current, each colour is made when asked.
-* **Step B, the transposed table** (default on this branch; `-DMB_ATT_U16` gives step A's
+* **Step B (`889d769`), the transposed table** (default on this branch; `-DMB_ATT_U16` gives step A's
   per-square form for A/B tests in the same tree). `StateInfo::atk[2][16]`, unused slots 0.
   * Dirty slots: slots that appeared or disappeared, the slots of the pieces of c now on a
     changed square, and `sets_meeting(old atk[c], changed squares) & sliders`: two
