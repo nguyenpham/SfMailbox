@@ -101,6 +101,13 @@ struct StateInfo {
     u8     nChanged;
     Square changedSq[4];
     Square blocker[COLOR_NB][Mailbox::DIR_NB];
+#ifdef MB_SIMD
+    // The same blockers as a set of squares (bit s = the piece on s is a
+    // blocker), valid together with blocker[c]: is_blocker() is then one bit
+    // test instead of DirTo[ksq][s] and blocker[c][d]. Made from the lane mask
+    // of the king's ray gather by one bit shuffle (lane_mask_to_squares).
+    u64 blockerMask[COLOR_NB];
+#endif
 
     // SIMD mailbox: Stockfish's check squares, computed on first use
     // (Position::gives_direct_check) when checkSqValid is 0: checkSq[s] has bit
@@ -390,6 +397,11 @@ inline const Square* Position::blockers(Color c) const {
 }
 
 inline bool Position::is_blocker(Color c, Square s) const {
+#ifdef MB_SIMD
+    if (!(st->blockersValid & (1 << c)))
+        compute_blockers(c);
+    return (st->blockerMask[c] >> s) & 1;
+#endif
     const int d = Mailbox::DirTo[square<KING>(c)][s];
     return d >= 0 && blockers(c)[d] == s;
 }

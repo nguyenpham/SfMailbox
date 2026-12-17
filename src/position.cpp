@@ -735,6 +735,8 @@ void Position::update_slider_blockers(Color c) const {
     _mm_storel_epi64((__m128i*) sq, _mm512_castsi512_si128(_mm512_maskz_compress_epi8(f1, idx)));
     for (int d = 0; d < DIR_NB; ++d)
         st->blocker[c][d] = (any >> (8 * d + 7)) & 1 ? Square(sq[d]) : SQ_NONE;
+    // the blocker lanes (f1 of the rays with a hit; never a sentinel lane) as squares
+    st->blockerMask[c] = lane_mask_to_squares(ksq, f1 & ((any >> 7) * 0xFF));
 #else
     for (int d = 0; d < DIR_NB; ++d)
         scan_blocker(c, ksq, d);
@@ -758,7 +760,10 @@ void Position::update_blockers_after_move(Color c, const Square* changed, int n)
         if (any)
             update_slider_blockers(c);
         else
+        {
             std::memcpy(st->blocker[c], st->previous->blocker[c], sizeof(st->blocker[c]));
+            st->blockerMask[c] = st->previous->blockerMask[c];
+        }
         return;
     }
 #endif
@@ -1367,6 +1372,9 @@ void Position::do_move(Move                      m,
 
                 // SF: blockersForKing[them] of the position before the move
                 auto wasBlocker = [&](Square s) {
+#ifdef MB_SIMD
+                    return bool((prev->blockerMask[them] >> s) & 1);
+#endif
                     const int d = DirTo[ksq][s];
                     return d >= 0 && prev->blocker[them][d] == s;
                 };
@@ -2657,6 +2665,14 @@ bool Position::pos_is_ok() const {
                     scan_blocker(c, square<KING>(c), d);
                 if (std::memcmp(saved[c], st->blocker[c], sizeof(saved[c])))
                     assert(0 && "pos_is_ok: Blockers");
+#ifdef MB_SIMD
+                u64 m = 0;
+                for (int d = 0; d < DIR_NB; ++d)
+                    if (saved[c][d] != SQ_NONE)
+                        m |= 1ULL << saved[c][d];
+                if (m != st->blockerMask[c])
+                    assert(0 && "pos_is_ok: blockerMask");
+#endif
             }
     }
 

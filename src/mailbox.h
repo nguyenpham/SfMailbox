@@ -437,22 +437,36 @@ inline bool stepper_attacks_simd(const BoardVec& bv, Color c, Square s) {
 
 #ifdef MB_SIMD
 // RayLaneOf[s][t]: the lane of square t in the 64-byte Rays[s] (8 * direction
-// + distance - 1), or 0x40 when t is not on a line through s. Used as the
+// + distance - 1), or 0x47 when t is not on a line through s. Used as the
 // index of a byte permute that maps per-lane values of a ray gather back to
-// squares (0x40: bit 6 picks the second table, which is zero; vpermi2b reads
-// only bits 0-6 of an index, so 0x80 would read lane 0).
+// squares (0x47: bit 6 picks the second table, which is a constant; vpermi2b
+// reads only bits 0-6 of an index, so 0x80 would read lane 0), and as the
+// index of a bit shuffle (vpshufbitqmb, lane_mask_to_squares) that maps a
+// 64-bit lane mask to a 64-bit square mask: that one reads only bits 0-5, so
+// 0x47 reads lane 7, the sentinel lane of ray 0, never a square (a ray has at
+// most 7 squares).
 alignas(64) inline constexpr auto RayLaneOf = []() {
     std::array<std::array<u8, SQUARE_NB>, SQUARE_NB> t{};
     for (int s = 0; s < 64; ++s)
     {
         for (int i = 0; i < 64; ++i)
-            t[s][i] = 0x40;
+            t[s][i] = 0x47;
         for (int d = 0; d < DIR_NB; ++d)
             for (int i = 0; i < 8 && Rays[s][d][i] != RAY_END; ++i)
                 t[s][Rays[s][d][i]] = u8(8 * d + i);
     }
     return t;
 }();
+
+// A lane mask of the ray gather from s (one bit per lane of Rays[s]) as a
+// mask of squares: bit t set when the lane of square t is set. One bit
+// shuffle (AVX-512 BITALG vpshufbitqmb): result bit t = bit RayLaneOf[s][t]
+// of the lane mask (the idea from 87flowers.com, "accelerating incremental
+// attack tables", part 3). Lanes 7, 15, ... (the sentinels) must be clear.
+inline u64 lane_mask_to_squares(Square s, u64 lanes) {
+    return _mm512_bitshuffle_epi64_mask(_mm512_set1_epi64((long long) lanes),
+                                        _mm512_load_si512(RayLaneOf[s].data()));
+}
 
 // Stockfish's check squares as one 64-byte table: out[s] has bit 1 << pt
 // when a piece of type pt and colour c placed on s would attack the king on
