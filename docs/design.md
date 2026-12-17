@@ -265,6 +265,10 @@ Users of the gather:
   blocker (`f1`) when a sniper lies strictly between them: `sn & (f2 - f1) & ~f1`. This is
   exactly `scan_blocker()`, and `pos_is_ok()` (debug builds) checks it against the scalar scan
   on every move.
+  Branch `flowers`: the blocker lanes `f1` (of the rays with a hit) become a 64-bit square
+  mask, `StateInfo::blockerMask[c]`, with one AVX-512 BITALG bit shuffle (`vpshufbitqmb`,
+  `lane_mask_to_squares()`), and `is_blocker()` is one bit test. The per-direction array is
+  filled from the mask only when asked ([87flowers-ideas.md](87flowers-ideas.md) section 2).
 
 ### 5.1 Threat features with the SIMD mailbox
 

@@ -203,6 +203,12 @@ Against SF19: **0.744 → 0.849**. Perft is unchanged: it generates `LEGAL` move
 `gives_check`, the move picker or the NNUE accumulator. What is left: [speed-analysis.md](speed-analysis.md)
 section 3.
 
+### 3.4 Branch `flowers`: ideas from 87flowers.com (2026-12-17, not merged)
+
+Blockers kept as a square mask made with a BITALG bit shuffle: bench **1.018** of main (0.845 of SF19),
+perft about 1.02 of SF19, exact (same tree). The ray index computed with GFNI instead of loaded ran at the
+same speed. No match. Details: [87flowers-ideas.md](87flowers-ideas.md).
+
 ## 4. Strength
 
 ### 4.1 Equal nodes: is the port faithful?

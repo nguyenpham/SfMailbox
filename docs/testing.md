@@ -109,6 +109,33 @@ per engine lives through all rounds, and with 26 other engine processes running 
 keep a good or bad placement (CCD, shared caches, memory) for its whole life: two `speed.py` runs
 of the same pair gave 0.96 and 1.27, while `bench_rr.py` runs agree within about 1 %. Engine paths need a directory part (`./sfmb.exe`).
 
+### 4.2 Perft on a busy PC: `tests/perft_rr.py`
+
+```
+python tests/perft_rr.py 8 ./sfbb.exe ./sfmb-main.exe ./sfmb.exe      # from out/
+```
+
+The perft counterpart of `bench_rr.py`: in a fresh engine process per run, perft 5 of Kiwipete and perft 6
+of the start position (no bulk counting), CPU cycles per node, round-robin with the order reversed every
+other round.
+
+### 4.3 Trap: one exe file can be slow in every process (2026-12-17)
+
+A release build of main measured **0.65** of SF19 in perft and 0.79 in bench, in every fresh process,
+8 rounds in a row. A second build of the same source measured 1.00 and 0.82. The two files differed only in
+the PE time stamp and checksum (4 bytes), and **a byte-identical copy of the slow file ran at full speed**
+(perft 1.009 of the good build). So the slowness belonged to that one file, not to the code. The likely cause
+is that Windows maps an exe's code pages from the file cache. Every process of that file shares the same
+physical pages, so a bad physical placement (cache-set conflicts) stays with the file for as long as it
+is cached. Fresh processes do not get rid of it.
+
+This made a 2 % gain look like 7.6 % ([87flowers-ideas.md](87flowers-ideas.md) section 2.3). Rules since
+then:
+- measure **two copies** of each build (`cp sfmb.exe sfmb-c.exe`) in the same round robin. If the copies
+  disagree by more than ~2 %, the slower file is an outlier: drop it, or make another copy;
+- compare `perft_rr.py` and `bench_rr.py` with each other. A change that is not about perft should leave
+  perft unchanged, and a 30 % perft difference between two builds of the same code points to this trap.
+
 ## 5. A bug worth knowing: the 64-entry board copy (fixed in 0aeddf1)
 
 After the `OFFBOARD` sentinel went in, the canonical bench gave 2988425 instead of 2331920,
