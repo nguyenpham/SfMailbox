@@ -102,8 +102,9 @@ struct StateInfo {
     Square changedSq[4];
     Square blocker[COLOR_NB][Mailbox::DIR_NB];
 #ifdef MB_SIMD
-    // The same blockers as a set of squares (bit s = the piece on s is a
-    // blocker), valid together with blocker[c]: is_blocker() is then one bit
+    // SIMD mailbox: the blockers as a set of squares (bit s = the piece on s
+    // is a blocker), what blockersValid bit c says is computed (blocker[c] is
+    // then only filled on demand, by blockers()): is_blocker() is one bit
     // test instead of DirTo[ksq][s] and blocker[c][d]. Made from the lane mask
     // of the king's ray gather by one bit shuffle (lane_mask_to_squares).
     u64 blockerMask[COLOR_NB];
@@ -393,6 +394,18 @@ inline Square Position::checker_sq(int i) const {
 inline const Square* Position::blockers(Color c) const {
     if (!(st->blockersValid & (1 << c)))
         compute_blockers(c);
+#ifdef MB_SIMD
+    // SIMD mailbox: only the mask is kept; fill the per-direction squares
+    // from it (rare: pinners_of, mbdump)
+    const Square ksq = square<KING>(c);
+    for (int d = 0; d < Mailbox::DIR_NB; ++d)
+        st->blocker[c][d] = SQ_NONE;
+    for (u64 m = st->blockerMask[c]; m; m &= m - 1)
+    {
+        const Square b = Square(__builtin_ctzll(m));
+        st->blocker[c][Mailbox::DirTo[ksq][b]] = b;
+    }
+#endif
     return st->blocker[c];
 }
 

@@ -711,7 +711,7 @@ void Position::update_slider_blockers(Color c) const {
     // zero; f1/f2 = the first and second lane of ns. The ray has a blocker
     // (f1) when a sniper lies between f1 and f2: exactly scan_blocker().
     constexpr u64 Ones = 0x0101010101010101ULL, High = 0x8080808080808080ULL;
-    const __m512i idx  = _mm512_loadu_si512(Rays[ksq].data());
+    const __m512i idx  = ray_vec(ksq);
     const __m512i g =
       _mm512_permutex2var_epi8(_mm512_loadu_si512(board.data()), idx, _mm512_set1_epi8(char(OFFBOARD)));
     const Color them = ~c;
@@ -731,11 +731,9 @@ void Position::update_slider_blockers(Color c) const {
     const u64 hit = sn & (f2 - f1) & ~f1;  // snipers strictly between f1 and f2
     // per ray: high bit set when the ray's byte of hit is non-zero
     const u64 any = (hit | ((hit & ~High) + ~High)) & High;
-    alignas(8) u8 sq[8];
-    _mm_storel_epi64((__m128i*) sq, _mm512_castsi512_si128(_mm512_maskz_compress_epi8(f1, idx)));
-    for (int d = 0; d < DIR_NB; ++d)
-        st->blocker[c][d] = (any >> (8 * d + 7)) & 1 ? Square(sq[d]) : SQ_NONE;
-    // the blocker lanes (f1 of the rays with a hit; never a sentinel lane) as squares
+    // The blocker lanes (f1 of the rays with a hit; never a sentinel lane) as
+    // squares. Only the mask is kept: blocker[c][d] is filled from it on
+    // demand (Position::blockers), which only pinners_of() and mbdump need.
     st->blockerMask[c] = lane_mask_to_squares(ksq, f1 & ((any >> 7) * 0xFF));
 #else
     for (int d = 0; d < DIR_NB; ++d)
@@ -760,10 +758,7 @@ void Position::update_blockers_after_move(Color c, const Square* changed, int n)
         if (any)
             update_slider_blockers(c);
         else
-        {
-            std::memcpy(st->blocker[c], st->previous->blocker[c], sizeof(st->blocker[c]));
             st->blockerMask[c] = st->previous->blockerMask[c];
-        }
         return;
     }
 #endif
@@ -949,7 +944,7 @@ void Position::lesser_threats(Color c, u8* out) const {
             for (int i = 0; i < pieceCount[pc]; ++i)
             {
                 const Square    s     = pieceList[pc][i];
-                const __m512i   idx   = _mm512_loadu_si512(Rays[s].data());
+                const __m512i   idx   = ray_vec(s);
                 const __m512i   g     = _mm512_permutex2var_epi8(bv, idx, Off);
                 const __mmask64 k     = _mm512_test_epi8_mask(g, g);
                 const __mmask64 first = k & ~(k - 0x0101010101010101ULL);
@@ -2083,7 +2078,7 @@ bool Position::see_ge(Move m, int threshold) const {
     const __m512i From  = _mm512_set1_epi8(char(from));
 
     // Rays: g = the board along the 8 rays
-    const __m512i idx = _mm512_loadu_si512(Rays[to].data());
+    const __m512i idx = ray_vec(to);
     const __m512i g   = _mm512_permutex2var_epi8(B, idx, Off);
     const __m512i T   = _mm512_and_si512(g, Seven);
     u64           k   = _mm512_test_epi8_mask(g, g) & ~_mm512_cmpeq_epi8_mask(idx, From);
@@ -2663,15 +2658,18 @@ bool Position::pos_is_ok() const {
             {
                 for (int d = 0; d < DIR_NB; ++d)
                     scan_blocker(c, square<KING>(c), d);
-                if (std::memcmp(saved[c], st->blocker[c], sizeof(saved[c])))
-                    assert(0 && "pos_is_ok: Blockers");
 #ifdef MB_SIMD
+                // SIMD: only blockerMask is kept (blocker[c] is filled on demand)
+                (void) saved;
                 u64 m = 0;
                 for (int d = 0; d < DIR_NB; ++d)
-                    if (saved[c][d] != SQ_NONE)
-                        m |= 1ULL << saved[c][d];
+                    if (st->blocker[c][d] != SQ_NONE)
+                        m |= 1ULL << st->blocker[c][d];
                 if (m != st->blockerMask[c])
                     assert(0 && "pos_is_ok: blockerMask");
+#else
+                if (std::memcmp(saved[c], st->blocker[c], sizeof(saved[c])))
+                    assert(0 && "pos_is_ok: Blockers");
 #endif
             }
     }

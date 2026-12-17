@@ -316,6 +316,26 @@ alignas(64) inline constexpr u8 LaneIndex[64] = {
   0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7};
 #endif
 
+// Rays[s] as a vector. With -DMB_RAYS_GFNI it is computed instead of loaded
+// (idea from 87flowers.com, byteboard attack tables part 1): s in 0x88 form
+// (0rrr0fff) plus a constant offset per lane, the lanes with bit 3 or 7 set
+// are off the board (RAY_END), and one GF(2) affine transform
+// (gf2p8affineqb) packs 0rrr0fff back to 00rrrfff. Lane 7 of every ray gets
+// the offset 0x88, so it is always RAY_END. Saves the 4 KB table in L1.
+#ifdef MB_SIMD
+inline __m512i ray_vec(Square s) {
+#ifdef MB_RAYS_GFNI
+    const __m512i off = _mm512_setr_epi64((long long) 0x8870605040302010ULL, (long long) 0x8890A0B0C0D0E0F0ULL, (long long) 0x8807060504030201ULL, (long long) 0x88F9FAFBFCFDFEFFULL, (long long) 0x8877665544332211ULL, (long long) 0x88899AABBCCDDEEFULL, (long long) 0x88695A4B3C2D1E0FULL, (long long) 0x8897A6B5C4D3E2F1ULL);
+    const __m512i t   = _mm512_add_epi8(_mm512_set1_epi8(char(int(s) + (int(s) & 0x38))), off);
+    const __m512i sq  = _mm512_gf2p8affine_epi64_epi8(t, _mm512_set1_epi64(0x0102041020400000LL), 0);
+    return _mm512_mask_blend_epi8(_mm512_test_epi8_mask(t, _mm512_set1_epi8(char(0x88))), sq,
+                                  _mm512_set1_epi8(RAY_END));
+#else
+    return _mm512_loadu_si512(Rays[s].data());
+#endif
+}
+#endif
+
 // The board as a vector register (SIMD mailbox), so a sequence of board
 // changes can update it in the register instead of reloading it: a 64-byte
 // load just after byte stores to the board cannot be forwarded from them and
@@ -346,7 +366,7 @@ inline void fronts(const Piece* bd, Square s, Square skip, Fronts& f, const Boar
     // lowest set bit of each group: the 8 fronts. Compress packs them in
     // direction order.
     static_assert(sizeof(Rays[0]) == 64);
-    const __m512i idx   = _mm512_loadu_si512(Rays[s].data());
+    const __m512i idx   = ray_vec(s);
     const __m512i board = bv ? *bv : _mm512_loadu_si512(bd);
     const __m512i g = _mm512_permutex2var_epi8(board, idx, _mm512_set1_epi8(char(OFFBOARD)));
     __mmask64     k = _mm512_test_epi8_mask(g, g);
@@ -389,7 +409,7 @@ struct ThreatFronts {
 };
 inline int front_lane(const ThreatFronts& f, int d) { return __builtin_ctzll(f.mask >> (8 * d)); }
 inline void threat_fronts(const Piece*, Square s, ThreatFronts& f, const BoardVec& bv) {
-    const __m512i   idx   = _mm512_loadu_si512(Rays[s].data());
+    const __m512i   idx   = ray_vec(s);
     const __m512i   g     = _mm512_permutex2var_epi8(bv, idx, _mm512_set1_epi8(char(OFFBOARD)));
     const __mmask64 k     = _mm512_test_epi8_mask(g, g);
     const __mmask64 first = k & ~(k - 0x0101010101010101ULL);
@@ -410,7 +430,7 @@ inline void threat_fronts(const Piece* bd, Square s, ThreatFronts& f, const Boar
 // each front piece's sliding directions (only for sliders of colour c), tested
 // against the direction of its lane. No compress, no loop.
 inline bool slider_attacks_simd(const BoardVec& bv, Color c, Square s, Square skip) {
-    const __m512i idx = _mm512_loadu_si512(Rays[s].data());
+    const __m512i idx = ray_vec(s);
     const __m512i g   = _mm512_permutex2var_epi8(bv, idx, _mm512_set1_epi8(char(OFFBOARD)));
     __mmask64     k   = _mm512_test_epi8_mask(g, g);
     if (skip != SQ_NONE)
@@ -475,7 +495,7 @@ inline u64 lane_mask_to_squares(Square s, u64 lanes) {
 // (rook + queen on rays 0-3, bishop + queen on rays 4-7), mapped back to
 // squares by one permute; knights and pawns from StepCheck.
 inline void check_squares_simd(const __m512i& bv, Color c, Square ksq, u8* out) {
-    const __m512i   idx   = _mm512_loadu_si512(Rays[ksq].data());
+    const __m512i   idx   = ray_vec(ksq);
     const __m512i   g     = _mm512_permutex2var_epi8(bv, idx, _mm512_set1_epi8(char(OFFBOARD)));
     const __mmask64 k     = _mm512_test_epi8_mask(g, g);
     const __mmask64 first = k & ~(k - 0x0101010101010101ULL);

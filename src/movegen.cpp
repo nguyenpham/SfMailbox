@@ -291,7 +291,7 @@ Move* generate_moves(const Position& pos, Move* moveList, const u8* evTarget) {
                 // pack the target squares with compress and write the moves
                 // with one masked store.
                 static_assert(sizeof(Move) == 2);
-                const __m512i   idx = _mm512_loadu_si512(Rays[from].data());
+                const __m512i   idx = ray_vec(from);
                 const __m512i   g   = _mm512_permutex2var_epi8(
                   _mm512_loadu_si512(bd), idx, _mm512_set1_epi8(char(OFFBOARD)));
                 const __mmask64 k     = _mm512_test_epi8_mask(g, g);
